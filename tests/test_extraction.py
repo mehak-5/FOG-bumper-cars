@@ -252,16 +252,17 @@ def test_detector_rejects_unknown_weight_type_and_missing_files(tmp_path):
         YOLODetector(tmp_path / "ok.onnx", tmp_path / "t.yaml")
 
 
-def test_default_detector_resolves_model_from_app_root_not_cwd(tmp_path, monkeypatch):
+def test_default_detector_raises_when_weights_missing(tmp_path, monkeypatch):
     from backend.app.config import DetectionConfig, GeometryConfig, KinematicsConfig
-    from backend.app.processing.extraction import DummyDetector, build_default_detector
+    from backend.app.processing.extraction import build_default_detector
     from backend.app.processing.settings import ProcessingSettings
 
     monkeypatch.chdir(tmp_path)
     settings = ProcessingSettings(
         tmp_path / "nowhere", DetectionConfig(), GeometryConfig(), KinematicsConfig()
     )
-    assert isinstance(build_default_detector(settings), DummyDetector)
+    with pytest.raises(FileNotFoundError):
+        build_default_detector(settings)
 
 
 def test_empty_dataframe_has_world_columns_with_dtypes():

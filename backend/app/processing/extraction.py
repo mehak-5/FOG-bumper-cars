@@ -146,14 +146,10 @@ class YOLODetector:
 
 
 def build_default_detector(settings: ProcessingSettings) -> Detector:
-    """Detector from venue.yaml. Missing weights fall back to DummyDetector (no detections)."""
+    """Detector from venue.yaml. Missing weights raise, so the job fails, not an empty reel."""
     det = settings.detection
-    model_path = settings.resolve(det.model_path)
-    if not model_path.is_file():
-        log.warning("YOLO weights not found at %s - using fallback detector", model_path)
-        return DummyDetector()
     return YOLODetector(
-        model_path,
+        settings.resolve(det.model_path),
         settings.resolve(det.tracker_config),
         conf=det.conf,
         iou=det.iou,
