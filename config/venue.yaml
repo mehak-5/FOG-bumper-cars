@@ -35,3 +35,34 @@ cameras:
   #   name: "Entrance"
   #   source: "rtsp://user:password@192.168.1.50:554/stream1"
   #   enabled: true
+
+# ---- Floor geometry (feet) ----
+geometry:
+  default_profile: ring_car       # used when a calibration file names no known arena type
+  profiles:
+    ring_car: {car_radius_ft: 2.75, ground_offset_ft: 0.15, contact_slack_ft: 0.50}
+    body_car: {car_radius_ft: 3.25, ground_offset_ft: 0.45, contact_slack_ft: 0.50}
+  # camera id -> calibration file (relative to the app root). Cameras not listed get no
+  # world coordinates (world_x_ft / world_y_ft stay empty, crash detection skips them).
+  calibration:
+    camera_1: config/calibration/bc1.json
+    camera_2: config/calibration/bc2.json
+
+# ---- Detection (YOLO + ByteTrack). Paths are relative to the app root ----
+detection:
+  model_path: backend/models/best.pt        # also accepts best.onnx / best_fp16_640.engine
+  tracker_config: backend/config/bytetrack_bumper.yaml
+  conf: 0.15
+  iou: 0.75
+  imgsz: 640
+
+# ---- Crash detection (Savitzky-Golay smoothing + 3-condition state machine) ----
+kinematics:
+  savgol_window: 9
+  savgol_polyorder: 2
+  min_contact_frames: 2
+  min_closing_speed_ft_s: 1.5
+  min_speed_change_ratio: 0.40
+  min_direction_change_deg: 30.0
+  response_window_sec: 0.50
+  refractory_period_sec: 2.0

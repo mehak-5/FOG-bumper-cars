@@ -103,3 +103,43 @@ def test_default_ports_are_distinct(tmp_path):
     p = write(tmp_path, "cameras:\n  - {id: a, name: A, source: 0}")
     cfg = load(p)
     assert (cfg.server.port, cfg.server.public_port) == (8000, 8001)
+
+
+def test_live_config_has_geometry_detection_and_kinematics():
+    cfg = load(ROOT / "config" / "venue.yaml")
+    assert cfg.detection.conf == 0.15
+    assert cfg.detection.iou == 0.75
+    assert cfg.detection.imgsz == 640
+    assert cfg.kinematics.refractory_period_sec == 2.0
+    assert cfg.kinematics.savgol_window == 9
+    assert cfg.geometry.profiles["ring_car"].car_radius_ft == 2.75
+    assert cfg.geometry.profiles["body_car"].car_radius_ft == 3.25
+    assert cfg.geometry.profiles["body_car"].contact_slack_ft == 0.50
+    assert set(cfg.geometry.calibration) == {"camera_1", "camera_2"}
+    for rel in [*cfg.geometry.calibration.values(), cfg.detection.tracker_config]:
+        assert (ROOT / rel).is_file(), rel
+
+
+def test_sections_are_optional_and_default_to_tuned_values(tmp_path):
+    cfg = load(ROOT / "config" / "venue.test.yaml")
+    assert cfg.detection.conf == 0.15
+    assert cfg.kinematics.refractory_period_sec == 2.0
+    assert cfg.geometry.calibration == {}
+
+
+def test_unknown_default_profile_is_rejected(tmp_path):
+    p = write(
+        tmp_path,
+        "geometry: {default_profile: nope}\ncameras:\n  - {id: a, name: A, source: 0}\n",
+    )
+    with pytest.raises(ConfigError):
+        load(p)
+
+
+def test_saving_the_live_config_keeps_the_new_sections(tmp_path):
+    import yaml
+
+    text = (ROOT / "config" / "venue.yaml").read_text(encoding="utf-8")
+    p = tmp_path / "venue.yaml"
+    save_config_text(p, yaml.safe_dump(yaml.safe_load(text), sort_keys=False))
+    assert load(p).geometry.calibration["camera_2"] == "config/calibration/bc2.json"

@@ -7,7 +7,6 @@ import contextlib
 import logging
 import os
 import subprocess
-import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.app.api.routes import build_router as build_api_router
-from backend.app.config import load_config
+from backend.app.config import load_config, resolve_app_root
 from backend.app.context import AppContext
 from backend.app.core.events import EventBus, Events
 from backend.app.core.logger import BusLogHandler, setup_file_logging
@@ -39,14 +38,6 @@ from backend.app.ws.router import build_router as build_ws_router
 
 log = logging.getLogger("backend")
 ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"]
-
-
-def resolve_app_root() -> Path:
-    if "BUMPER_APP_ROOT" in os.environ:
-        return Path(os.environ["BUMPER_APP_ROOT"]).resolve()
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent.parent
 
 
 APP_ROOT = resolve_app_root()
@@ -114,7 +105,9 @@ def create_app(
     trigger = KeyboardTrigger(
         bus, cfg.trigger.debounce_seconds, on_trigger_state=recorder.update_trigger_state
     )
-    processing = ProcessingService(cfg.sessions_dir, bus, spawn_fn=processing_spawn_fn)
+    processing = ProcessingService(
+        cfg.sessions_dir, bus, spawn_fn=processing_spawn_fn, config_path=config_path
+    )
     share = ShareService(cfg.sessions_dir, bus)
     tunnel = TunnelManager(
         bus,

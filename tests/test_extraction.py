@@ -175,3 +175,160 @@ def test_pipeline_stage_extracting_integration(tmp_path):
         assert len(df) > 0
     finally:
         set_detector_factory(None)
+
+
+# ---- Step 4/5: tuned detector, null-ID drop, geometry columns ----
+
+
+class _Box:
+    """One ultralytics-like box; `id` None means ByteTrack gave no track."""
+
+    def __init__(self, track_id, xyxy):
+        self.id = None if track_id is None else [track_id]
+        self.cls = [0]
+        self.conf = [0.9]
+        self.xyxy = [xyxy]
+
+
+class _Boxes(list):
+    def __init__(self, items, ids_present=True):
+        super().__init__(items)
+        self.id = object() if ids_present else None
+
+
+class _Result:
+    names = {0: "car_0"}
+
+    def __init__(self, boxes):
+        self.boxes = boxes
+
+
+def _detector_with(results):
+    from backend.app.processing.extraction import YOLODetector
+
+    det = YOLODetector.__new__(YOLODetector)  # skip loading real weights
+    det.conf, det.iou, det.imgsz, det.tracker = 0.15, 0.75, 640, "bytetrack_bumper.yaml"
+    calls = []
+
+    class _Model:
+        def track(self, **kwargs):
+            calls.append(kwargs)
+            return results
+
+    det.model = _Model()
+    return det, calls
+
+
+def test_yolo_detector_passes_tuned_settings_and_tracker_path():
+    det, calls = _detector_with([_Result(_Boxes([_Box(7, (1, 2, 3, 4))]))])
+    boxes = det.track_frame(np.zeros((10, 10, 3), dtype=np.uint8))
+    assert [b.track_id for b in boxes] == [7]
+    assert calls[0]["conf"] == 0.15
+    assert calls[0]["iou"] == 0.75
+    assert calls[0]["imgsz"] == 640
+    assert calls[0]["tracker"] == "bytetrack_bumper.yaml"
+    assert "quantize" not in calls[0]
+
+
+def test_untracked_boxes_are_dropped_not_given_a_shared_id():
+    frame = np.zeros((10, 10, 3), dtype=np.uint8)
+    det, _ = _detector_with([_Result(_Boxes([_Box(None, (1, 2, 3, 4))], ids_present=False))])
+    assert det.track_frame(frame) == []
+
+    det, _ = _detector_with([_Result(_Boxes([_Box(5, (1, 2, 3, 4)), _Box(None, (5, 6, 7, 8))]))])
+    assert [b.track_id for b in det.track_frame(frame)] == [5]
+
+
+def test_detector_rejects_unknown_weight_type_and_missing_files(tmp_path):
+    from backend.app.processing.extraction import YOLODetector
+
+    (tmp_path / "w.txt").write_text("x")
+    with pytest.raises(ValueError):
+        YOLODetector(tmp_path / "w.txt", tmp_path / "t.yaml")
+    with pytest.raises(FileNotFoundError):
+        YOLODetector(tmp_path / "missing.onnx", tmp_path / "t.yaml")
+    (tmp_path / "ok.onnx").write_text("x")
+    with pytest.raises(FileNotFoundError):  # weights present, tracker config missing
+        YOLODetector(tmp_path / "ok.onnx", tmp_path / "t.yaml")
+
+
+def test_default_detector_resolves_model_from_app_root_not_cwd(tmp_path, monkeypatch):
+    from backend.app.config import DetectionConfig, GeometryConfig, KinematicsConfig
+    from backend.app.processing.extraction import DummyDetector, build_default_detector
+    from backend.app.processing.settings import ProcessingSettings
+
+    monkeypatch.chdir(tmp_path)
+    settings = ProcessingSettings(
+        tmp_path / "nowhere", DetectionConfig(), GeometryConfig(), KinematicsConfig()
+    )
+    assert isinstance(build_default_detector(settings), DummyDetector)
+
+
+def test_empty_dataframe_has_world_columns_with_dtypes():
+    df = make_empty_detections_df()
+    assert str(df["world_x_ft"].dtype) == "float64"
+    assert str(df["world_y_ft"].dtype) == "float64"
+    assert str(df["in_floor"].dtype) == "bool"
+
+
+def _settings_with_bc1(tmp_path):
+    from backend.app.config import DetectionConfig, GeometryConfig, KinematicsConfig
+    from backend.app.processing.settings import ProcessingSettings
+    from tests.geometry_helpers import BC1
+
+    return ProcessingSettings(
+        tmp_path,
+        DetectionConfig(),
+        GeometryConfig(calibration={"camera_1": str(BC1)}),
+        KinematicsConfig(),
+    )
+
+
+def test_uncalibrated_camera_gets_nan_world_and_in_floor_true(tmp_path):
+    vid = make_test_video(tmp_path / "cam.mp4", num_frames=3)
+    records = extract_camera_video(vid, "camera_1", 0.0, FakeDetector(), frame_stride=1)
+    df = pd.DataFrame(records)
+    assert df["world_x_ft"].isna().all()
+    assert df["in_floor"].all()
+
+
+def test_calibrated_camera_gets_world_feet_and_floor_flag(tmp_path):
+    settings = _settings_with_bc1(tmp_path)
+    mapper = settings.mapper_for("camera_1")
+    assert settings.mapper_for("camera_9") is None  # no calibration mapped
+
+    vid = make_test_video(tmp_path / "cam.mp4", num_frames=3)  # 320x240 vs 1280x720 calibration
+    on_floor = DetectionBox(1, 0, "car_0", 0.9, 100.0, 120.0, 200.0, 200.0)
+    off_floor = DetectionBox(2, 0, "car_0", 0.9, 0.0, 0.0, 20.0, 20.0)  # top-left corner
+    det = FakeDetector([on_floor, off_floor])
+    df = pd.DataFrame(
+        extract_camera_video(vid, "camera_1", 0.0, det, frame_stride=1, mapper=mapper)
+    )
+
+    row = df[df["track_id"] == 1].iloc[0]
+    u, v = 150.0 * 4, (200.0 - 80.0 * 0.05) * 3  # 320x240 -> 1280x720, ground point
+    expected = mapper.pixel_to_floor((u, v))
+    assert (row["world_x_ft"], row["world_y_ft"]) == pytest.approx(expected, abs=0.01)
+    assert bool(row["in_floor"]) is mapper.is_playable(expected, is_floor=True)
+    assert bool(df[df["track_id"] == 2].iloc[0]["in_floor"]) is False
+
+
+def test_session_parquet_carries_world_columns_and_segmentation_still_runs(tmp_path):
+    from backend.app.processing.segmentation import segment_session
+
+    sdir = tmp_path / "ride_20260101_120000_geo123"
+    sdir.mkdir()
+    make_test_video(sdir / "cam.mp4", num_frames=6)
+    meta = {
+        "session_id": "20260101_120000_geo123",
+        "duration_seconds": 5.0,
+        "cameras": [{"id": "camera_1", "file": "cam.mp4", "offset_sec": 0.0}],
+    }
+    path = extract_session_detections(
+        sdir, meta, detector=FakeDetector(), settings=_settings_with_bc1(tmp_path)
+    )
+    df = pd.read_parquet(path)
+    assert list(df.columns) == DETECTIONS_COLUMNS
+    assert df["world_x_ft"].notna().all()
+    segment_session(sdir, meta)  # the wider schema must not break the next stage
+    assert (sdir / "moments.json").is_file()
