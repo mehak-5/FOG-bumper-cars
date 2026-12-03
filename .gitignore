@@ -20,3 +20,4 @@ electron/dist/
 .vite/
 ai-learning-companion-v1/
 models/
+.agents
