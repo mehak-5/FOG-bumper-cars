@@ -142,6 +142,7 @@ async def test_second_job_waits_for_first_to_finish(tmp_path):
                 and m1.get("processing", {}).get("status") == "done"
                 and m2
                 and m2.get("processing", {}).get("status") == "done"
+                and len(completed_order) == 2
             ):
                 break
             await asyncio.sleep(0.1)

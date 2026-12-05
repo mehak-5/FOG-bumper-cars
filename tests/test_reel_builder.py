@@ -266,5 +266,242 @@ def test_full_reel_builder_pipeline(tmp_path: Path) -> None:
     assert reel_info["height"] == 720
     assert reel_info["fps"] == 25
     assert reel_info["clip_count"] == 2
+    assert reel_info["crossfade_seconds"] == 0.3
+    assert reel_info["both_cameras"] is False
     # Duration ~ 3.0 + 3.0 - 0.3 = 5.7s (within 1.0s)
     assert 5.0 <= reel_info["duration_seconds"] <= 6.5
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg/ffprobe not installed")
+def test_pipeline_stage_building_integration(tmp_path: Path) -> None:
+    from backend.app.processing.pipeline import execute_stage
+
+    sdir = tmp_path / "ride_20260101_100001_def456"
+    sdir.mkdir(parents=True)
+
+    cam1 = sdir / "camera_1.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x480:rate=25",
+            "-t",
+            "6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(cam1),
+        ],
+        check=True,
+    )
+
+    moments_doc = {
+        "session_id": "20260101_100001_def456",
+        "total_duration_sec": 6.0,
+        "selected_moments": [
+            {
+                "id": "m1",
+                "start_sec": 0.5,
+                "end_sec": 3.0,
+                "duration_sec": 2.5,
+                "peak_sec": 1.5,
+                "best_camera_id": "camera_1",
+            }
+        ],
+    }
+    atomic_write_json(sdir / "moments.json", moments_doc)
+
+    meta = {
+        "session_id": "20260101_100001_def456",
+        "status": "completed",
+        "duration_seconds": 6.0,
+        "cameras": [{"id": "camera_1", "file": "camera_1.mp4", "offset_sec": 0.0}],
+        "reel": {"crossfade_seconds": 0.0},
+    }
+    atomic_write_json(sdir / "session.json", meta)
+
+    execute_stage("building", sdir, meta)
+
+    assert (sdir / "reel.mp4").is_file()
+    assert (sdir / "poster.jpg").is_file()
+    updated = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+    assert updated["reel"]["clip_count"] == 1
+    assert updated["reel"]["crossfade_seconds"] == 0.0
+    assert 2.0 <= updated["reel"]["duration_seconds"] <= 3.0
+
+
+def test_reel_config_loads_and_propagates_to_ranking(tmp_path: Path) -> None:
+    from backend.app.config import load_config
+    from backend.app.processing.ranking import rank_and_select_moments
+
+    app_root = tmp_path / "app"
+    assets_dir = app_root / "assets"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "intro.mp4").write_bytes(b"")
+
+    cfg_path = tmp_path / "venue.yaml"
+    cfg_path.write_text(
+        "reel:\n"
+        "  both_cameras: true\n"
+        "  crossfade_seconds: 0.5\n"
+        "  target_reel_seconds: 20.0\n"
+        "  intro_file: assets/intro.mp4\n"
+        "cameras:\n"
+        "  - {id: camera_1, name: Front, source: 0}\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(cfg_path, app_root, tmp_path)
+    assert cfg.reel.both_cameras is True
+    assert cfg.reel.crossfade_seconds == 0.5
+    assert cfg.reel.target_reel_seconds == 20.0
+    assert cfg.reel.intro_file == str((assets_dir / "intro.mp4").resolve())
+
+    sdir = tmp_path / "ride_20260101_100002_112233"
+    sdir.mkdir()
+    atomic_write_json(
+        sdir / "moments.json",
+        {"session_id": "20260101_100002_112233", "total_duration_sec": 30.0, "candidates": []},
+    )
+    meta = {
+        "session_id": "20260101_100002_112233",
+        "duration_seconds": 30.0,
+        "cameras": [{"id": "camera_1"}],
+        "reel": cfg.reel.model_dump(exclude_none=True),
+    }
+    rank_and_select_moments(sdir, meta)
+    ranked = json.loads((sdir / "moments.json").read_text(encoding="utf-8"))
+    assert ranked["reel_target_seconds"] == 20.0
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg/ffprobe not installed")
+def test_strict_no_bumper_cars_skips_reel(tmp_path: Path) -> None:
+    sdir = tmp_path / "ride_20260101_100003_no_car"
+    sdir.mkdir(parents=True)
+    cam1 = sdir / "camera_1.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x240:r=25:d=3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(cam1),
+        ],
+        check=True,
+    )
+    atomic_write_json(
+        sdir / "moments.json",
+        {
+            "session_id": "20260101_100003_no_car",
+            "total_duration_sec": 3.0,
+            "candidate_count": 0,
+            "candidates": [],
+            "selected_moments": [],
+            "bumper_car_detected": False,
+            "cameras_with_bumper_cars": [],
+        },
+    )
+    meta = {
+        "session_id": "20260101_100003_no_car",
+        "status": "completed",
+        "duration_seconds": 3.0,
+        "cameras": [{"id": "camera_1", "file": "camera_1.mp4", "offset_sec": 0.0}],
+        "reel": {"only_bumper_cars": True},
+    }
+    atomic_write_json(sdir / "session.json", meta)
+
+    out = build_reel(sdir, meta)
+    assert not out.exists()
+    assert not (sdir / "poster.jpg").exists()
+    updated = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+    assert updated["reel"]["status"] == "no_bumper_cars"
+    assert updated["reel"]["clip_count"] == 0
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg/ffprobe not installed")
+def test_strict_camera_filtering_excludes_blind_camera_when_both_cameras_enabled(
+    tmp_path: Path,
+) -> None:
+    sdir = tmp_path / "ride_20260101_100004_cam1_only"
+    sdir.mkdir(parents=True)
+    cam1 = sdir / "camera_1.mp4"
+    cam2 = sdir / "camera_2.mp4"
+    for p, color in [(cam1, "red"), (cam2, "blue")]:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=320x240:r=25:d=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(p),
+            ],
+            check=True,
+        )
+    # Only camera_1 detected bumper cars; camera_2 failed/saw none
+    atomic_write_json(
+        sdir / "moments.json",
+        {
+            "session_id": "20260101_100004_cam1_only",
+            "total_duration_sec": 4.0,
+            "bumper_car_detected": True,
+            "cameras_with_bumper_cars": ["camera_1"],
+            "selected_moments": [
+                {
+                    "id": "m1",
+                    "start_sec": 0.5,
+                    "end_sec": 2.5,
+                    "duration_sec": 2.0,
+                    "peak_sec": 1.5,
+                    "best_camera_id": "camera_2",  # even if stale, must fall back to active_cameras
+                    "active_cameras": ["camera_1"],
+                }
+            ],
+        },
+    )
+    meta = {
+        "session_id": "20260101_100004_cam1_only",
+        "status": "completed",
+        "duration_seconds": 4.0,
+        "cameras": [
+            {"id": "camera_1", "file": "camera_1.mp4", "offset_sec": 0.0},
+            {"id": "camera_2", "file": "camera_2.mp4", "offset_sec": 0.0},
+        ],
+        "reel": {"both_cameras": True, "only_bumper_cars": True, "crossfade_seconds": 0.0},
+    }
+    atomic_write_json(sdir / "session.json", meta)
+
+    out_reel = build_reel(sdir, meta)
+    assert out_reel.is_file()
+
+    # Extract center frame from right side (x=3*W/4) to confirm camera_2 (blue) is NOT hstacked
+    import cv2
+
+    cap = cv2.VideoCapture(str(out_reel))
+    ok, frame = cap.read()
+    cap.release()
+    assert ok and frame is not None
+    # BGR format: red frame -> R channel >> B channel across right half
+    b, g, r = frame[frame.shape[0] // 2, (frame.shape[1] * 3) // 4]
+    assert int(r) > 150 and int(b) < 50

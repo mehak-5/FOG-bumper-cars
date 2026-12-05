@@ -105,7 +105,9 @@ def build_router(ctx: AppContext) -> APIRouter:
                         yield (
                             b"--frame\r\n"
                             b"Content-Type: image/jpeg\r\n"
-                            b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n"
+                            b"Content-Length: "
+                            + str(len(frame)).encode()
+                            + b"\r\n\r\n"
                             + frame
                             + b"\r\n"
                         )
@@ -194,11 +196,20 @@ def build_router(ctx: AppContext) -> APIRouter:
         return {"queued": True}
 
     @router.get("/sessions/{session_id}/reel")
-    async def get_reel(session_id: str) -> FileResponse:
+    async def get_reel(session_id: str, download: bool = False) -> FileResponse:
         reel = _session_path(ctx, session_id) / "reel.mp4"
         if not reel.is_file():
             raise HTTPException(404, "No reel for this session")
+        if download:
+            return FileResponse(reel, media_type="video/mp4", filename=f"{session_id}_reel.mp4")
         return FileResponse(reel, media_type="video/mp4")  # Starlette serves Range requests
+
+    @router.get("/sessions/{session_id}/poster")
+    async def get_poster(session_id: str) -> FileResponse:
+        poster = _session_path(ctx, session_id) / "poster.jpg"
+        if not poster.is_file():
+            raise HTTPException(404, "No poster for this session")
+        return FileResponse(poster, media_type="image/jpeg")
 
     # ---------------- share ----------------
     @router.get("/sessions/{session_id}/share")

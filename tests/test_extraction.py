@@ -175,3 +175,22 @@ def test_pipeline_stage_extracting_integration(tmp_path):
         assert len(df) > 0
     finally:
         set_detector_factory(None)
+
+
+def test_yolo_detector_with_best_pt(tmp_path):
+    from backend.app.processing.extraction import DEFAULT_MODEL_PATH, YOLODetector
+
+    if not DEFAULT_MODEL_PATH.is_file():
+        pytest.skip("backend/models/best.pt not present")
+
+    detector = YOLODetector(DEFAULT_MODEL_PATH)
+    vid = make_test_video(tmp_path / "yolo.mp4", num_frames=4, fps=25.0)
+    records = extract_camera_video(
+        video_path=vid,
+        camera_id="camera_1",
+        offset_sec=0.0,
+        detector=detector,
+        frame_stride=2,
+    )
+    assert isinstance(records, list)
+    detector.reset()

@@ -318,3 +318,90 @@ def test_operator_share_endpoints(client, ctx):
     # 5. GET share after revoke -> 404
     res_after = client.get(f"/api/sessions/{sid}/share")
     assert res_after.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_reel_ready_triggers_public_share_and_isolation(operator_app, ctx):
+    from backend.app.core.events import Events
+
+    sid = "20260101_120000_fedcba"
+    sdir = ctx.cfg.sessions_dir / f"ride_{sid}"
+    sdir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        sdir / "session.json",
+        {
+            "session_id": sid,
+            "status": "completed",
+            "start_time": "2026-01-01T12:00:00+00:00",
+            "cameras": [],
+        },
+    )
+    reel_bytes = b"PUBLIC_REEL_BYTES"
+    (sdir / "reel.mp4").write_bytes(reel_bytes)
+    (sdir / "poster.jpg").write_bytes(b"\xff\xd8\xff\xe0POSTER")
+
+    share_events: list[dict] = []
+    ctx.bus.subscribe(Events.SHARE_CREATED, lambda d: share_events.append(d))
+
+    async with operator_app.router.lifespan_context(operator_app):
+        await ctx.bus.publish(Events.REEL_READY, {"session_id": sid})
+
+    assert len(share_events) == 1
+    url_path = share_events[0]["url"]
+    assert url_path.startswith("/r/")
+
+    pub_app = create_public_app(ctx.cfg, ctx.share)
+    async with AsyncClient(
+        transport=ASGITransport(app=pub_app), base_url="http://127.0.0.1:8001"
+    ) as pub:
+        r_page = await pub.get(url_path)
+        assert r_page.status_code == 200
+        r_video = await pub.get(f"{url_path}/video")
+        assert r_video.status_code == 200 and r_video.content == reel_bytes
+        assert (await pub.get("/api/health")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_serve_dual_coordinates_shutdown():
+    import asyncio
+    import signal
+
+    from backend.app.main import _serve_dual
+
+    class FakeServer:
+        def __init__(self, exit_after: float | None = None):
+            self.should_exit = False
+            self.force_exit = False
+            self.exit_after = exit_after
+            self.handled: list[int] = []
+
+        def handle_exit(self, sig: int, _frame) -> None:
+            self.handled.append(sig)
+            self.should_exit = True
+
+        def capture_signals(self):
+            raise AssertionError("secondary server must not capture signals")
+
+        async def serve(self) -> None:
+            if self.exit_after is not None:
+                await asyncio.sleep(self.exit_after)
+                return
+            while not self.should_exit:
+                await asyncio.sleep(0.01)
+
+    op = FakeServer()
+    pub = FakeServer(exit_after=0.02)
+    op.capture_signals = None  # unused on op inside FakeServer.serve
+
+    await _serve_dual(op, pub)
+    assert op.should_exit is True
+    assert pub.should_exit is True
+
+    op2 = FakeServer()
+    pub2 = FakeServer()
+    op2.capture_signals = None
+    task = asyncio.create_task(_serve_dual(op2, pub2))
+    await asyncio.sleep(0.02)
+    op2.handle_exit(signal.SIGINT, None)
+    await task
+    assert op2.should_exit is True and pub2.should_exit is True

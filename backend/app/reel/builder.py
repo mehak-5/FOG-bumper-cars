@@ -68,6 +68,26 @@ def get_duration(file_path: Path, ffprobe_bin: str | None = None) -> float:
     return 0.0
 
 
+def _safe_duration(file_path: Path, ffprobe_bin: str | None = None) -> float:
+    """Return media duration in seconds, or 0.0 if probing fails."""
+    try:
+        return get_duration(file_path, ffprobe_bin=ffprobe_bin)
+    except Exception as err:
+        log.debug("Could not probe duration for %s: %s", file_path, err)
+        return 0.0
+
+
+def _clamp_window(start_sec: float, duration_sec: float, src_dur: float) -> tuple[float, float]:
+    """Clamp clip start and duration cleanly within an available source duration."""
+    safe_start = max(0.0, start_sec)
+    safe_dur = max(0.2, duration_sec)
+    if src_dur <= 0.0:
+        return safe_start, safe_dur
+    clamped_start = min(safe_start, max(0.0, src_dur - 0.5))
+    remaining = max(0.2, src_dur - clamped_start)
+    return clamped_start, min(safe_dur, remaining)
+
+
 def normalize_clip(
     source_path: Path,
     out_path: Path,
@@ -81,48 +101,52 @@ def normalize_clip(
     second_source_path: Path | None = None,
     second_start_sec: float = 0.0,
     ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+    src_duration: float | None = None,
+    second_src_duration: float | None = None,
 ) -> Path:
     """Trim and normalize clip to target resolution, framerate, and pixel format."""
     bin_path = ffmpeg_bin or get_ffmpeg_cmd()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Ensure start_sec is not past source duration
-    try:
-        src_dur = get_duration(source_path, ffprobe_bin=None)
-        if src_dur > 0:
-            start_sec = max(0.0, min(start_sec, max(0.0, src_dur - 0.5)))
-    except Exception:
-        pass
+    # Probe source duration once if caller did not precompute it
+    src_dur = src_duration if src_duration is not None else _safe_duration(source_path, ffprobe_bin)
+    start_sec, effective_dur = _clamp_window(start_sec, duration_sec, src_dur)
 
-    if both_cameras and second_source_path and second_source_path.is_file():
-        try:
-            sec_dur = get_duration(second_source_path, ffprobe_bin=None)
-            if sec_dur > 0:
-                second_start_sec = max(0.0, min(second_start_sec, max(0.0, sec_dur - 0.5)))
-        except Exception:
-            pass
-        # Stack two camera angles side-by-side into 1280x720
+    use_hstack = bool(both_cameras and second_source_path and second_source_path.is_file())
+    if use_hstack and second_source_path is not None:
+        sec_dur = (
+            second_src_duration
+            if second_src_duration is not None
+            else _safe_duration(second_source_path, ffprobe_bin)
+        )
+        second_start_sec, sec_eff_dur = _clamp_window(second_start_sec, effective_dur, sec_dur)
+        if sec_dur > 0.0:
+            effective_dur = min(effective_dur, sec_eff_dur)
+
+    if use_hstack:
+        # Stack two camera angles side-by-side into width x height
         half_w = width // 2
         vf_chain = (
             f"[0:v]scale={half_w}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={half_w}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1[v0];"
             f"[1:v]scale={half_w}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={half_w}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1[v1];"
-            f"[v0][v1]hstack=inputs=2[outv]"
+            f"[v0][v1]hstack=inputs=2:shortest=1,format=yuv420p[outv]"
         )
         cmd = [
             bin_path,
             "-y",
             "-ss",
-            f"{max(0.0, start_sec):.3f}",
+            f"{start_sec:.3f}",
             "-t",
-            f"{duration_sec:.3f}",
+            f"{effective_dur:.3f}",
             "-i",
             str(source_path),
             "-ss",
-            f"{max(0.0, second_start_sec):.3f}",
+            f"{second_start_sec:.3f}",
             "-t",
-            f"{duration_sec:.3f}",
+            f"{effective_dur:.3f}",
             "-i",
             str(second_source_path),
             "-filter_complex",
@@ -145,15 +169,15 @@ def normalize_clip(
     else:
         vf_chain = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
         )
         cmd = [
             bin_path,
             "-y",
             "-ss",
-            f"{max(0.0, start_sec):.3f}",
+            f"{start_sec:.3f}",
             "-t",
-            f"{duration_sec:.3f}",
+            f"{effective_dur:.3f}",
             "-i",
             str(source_path),
             "-vf",
@@ -229,7 +253,7 @@ def join_clips(
             raise RuntimeError(f"Single clip join failed: {res.stderr[-1000:]}")
         return out_path
 
-    if crossfade_sec <= 0.0:
+    if crossfade_sec <= 0.0 or min(clip_durations, default=0.0) < 0.15:
         # Direct concatenation
         concat_txt = out_path.parent / "concat_list.txt"
         lines = [f"file '{p.resolve().as_posix()}'" for p in clip_paths]
@@ -255,8 +279,9 @@ def join_clips(
             raise RuntimeError(f"Concat join failed: {res.stderr[-1000:]}")
         return out_path
 
-    # Crossfade concatenation
-    filter_complex, out_stream, _ = build_xfade_filter(clip_durations, crossfade_sec)
+    # Crossfade cannot exceed half the shortest clip duration
+    safe_xfade = min(crossfade_sec, min(clip_durations) * 0.45)
+    filter_complex, out_stream, _ = build_xfade_filter(clip_durations, safe_xfade)
     cmd = [bin_path, "-y"]
     for p in clip_paths:
         cmd.extend(["-i", str(p)])
@@ -313,6 +338,134 @@ def generate_poster(
     return poster_path
 
 
+def _build_empty_fallback_reel(
+    session_dir: Path,
+    meta: dict[str, Any],
+    reel_opts: dict[str, Any],
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    ffmpeg_bin: str | None = None,
+) -> Path:
+    """Create a minimal placeholder reel.mp4 and poster.jpg when no raw videos exist."""
+    out_reel = session_dir / "reel.mp4"
+    poster_path = session_dir / "poster.jpg"
+    ffmpeg_path = ffmpeg_bin or get_ffmpeg_cmd()
+    if shutil.which(ffmpeg_path):
+        cmd = [
+            ffmpeg_path,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=black:s={width}x{height}:r={fps}:d=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            "-movflags",
+            "+faststart",
+            str(out_reel),
+        ]
+        subprocess.run(cmd, capture_output=True, text=True)
+        if out_reel.is_file() and out_reel.stat().st_size > 0:
+            generate_poster(out_reel, poster_path, at_sec=0.0, ffmpeg_bin=ffmpeg_bin)
+    if not out_reel.is_file() or out_reel.stat().st_size == 0:
+        out_reel.write_bytes(b"")
+        poster_path.write_bytes(b"")
+
+    reel_info = {
+        "path": out_reel.name,
+        "poster_path": poster_path.name,
+        "duration_seconds": 1.0 if out_reel.stat().st_size > 0 else 0.0,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "clip_count": 0,
+        "built_at": datetime.now(UTC).isoformat(),
+    }
+    meta["reel"] = {**reel_opts, **reel_info}
+    atomic_write_json(session_dir / "session.json", meta)
+    return out_reel
+
+
+def _append_extra_clip(
+    file_path_str: Any,
+    out_clip: Path,
+    clip_paths: list[Path],
+    clip_durations: list[float],
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+) -> None:
+    """Normalize and append an optional intro/outro bumper clip if the file exists."""
+    if not file_path_str:
+        return
+    src_file = Path(str(file_path_str))
+    if not src_file.is_file():
+        return
+    raw_dur = _safe_duration(src_file, ffprobe_bin)
+    if raw_dur <= 0.0:
+        return
+    normalize_clip(
+        source_path=src_file,
+        out_path=out_clip,
+        start_sec=0.0,
+        duration_sec=raw_dur,
+        width=width,
+        height=height,
+        fps=fps,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+        src_duration=raw_dur,
+    )
+    actual_dur = _safe_duration(out_clip, ffprobe_bin) or raw_dur
+    clip_paths.append(out_clip)
+    clip_durations.append(actual_dur)
+
+
+def _record_no_reel(
+    session_dir: Path,
+    meta: dict[str, Any],
+    reel_opts: dict[str, Any],
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    reason: str,
+) -> Path:
+    """Persist clean metadata when no bumper-car frames qualify for a reel."""
+    out_reel = session_dir / "reel.mp4"
+    poster_path = session_dir / "poster.jpg"
+    out_reel.unlink(missing_ok=True)
+    poster_path.unlink(missing_ok=True)
+    shutil.rmtree(session_dir / "clips", ignore_errors=True)
+
+    reel_info = {
+        "status": "no_bumper_cars",
+        "path": None,
+        "poster_path": None,
+        "duration_seconds": 0.0,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "clip_count": 0,
+        "skipped_reason": reason,
+        "built_at": datetime.now(UTC).isoformat(),
+    }
+    meta["reel"] = {**reel_opts, **reel_info}
+    atomic_write_json(session_dir / "session.json", meta)
+    log.info("Skipped reel build for %s: %s", session_dir.name, reason)
+    return out_reel
+
+
 def build_reel(
     session_dir: Path,
     meta: dict[str, Any],
@@ -329,12 +482,20 @@ def build_reel(
 
     moments_doc = json.loads(moments_path.read_text(encoding="utf-8"))
     selected_moments: list[dict[str, Any]] = moments_doc.get("selected_moments", [])
-    if not selected_moments:
+    if not selected_moments and "bumper_car_detected" not in moments_doc:
         from backend.app.processing.ranking import rank_and_select_moments
 
         rank_and_select_moments(session_dir, meta)
         moments_doc = json.loads(moments_path.read_text(encoding="utf-8"))
         selected_moments = moments_doc.get("selected_moments", [])
+
+    reel_opts = dict(meta.get("reel") or {})
+    only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
+    target_width = int(reel_opts.get("width") or DEFAULT_WIDTH)
+    target_height = int(reel_opts.get("height") or DEFAULT_HEIGHT)
+    target_fps = int(reel_opts.get("fps") or DEFAULT_FPS)
+    crossfade_raw = reel_opts.get("crossfade_seconds")
+    crossfade_sec = float(crossfade_raw) if crossfade_raw is not None else DEFAULT_CROSSFADE
 
     # Map cameras by id to their file path and offset_sec
     cam_meta = meta.get("cameras", [])
@@ -349,60 +510,51 @@ def build_reel(
                 "offset_sec": float(c.get("offset_sec") or 0.0),
             }
 
-    # Available camera files
     available_cams = [cid for cid, info in cam_info.items() if info["path"].is_file()]
     if not available_cams:
-        # Fallback search for any mp4 in session_dir other than reel.mp4
         found = [p for p in session_dir.glob("*.mp4") if p.name != "reel.mp4"]
         if not found:
-            out_reel = session_dir / "reel.mp4"
-            poster_path = session_dir / "poster.jpg"
-            ffmpeg_path = ffmpeg_bin or get_ffmpeg_cmd()
-            if shutil.which(ffmpeg_path):
-                cmd = [
-                    ffmpeg_path,
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=1280x720:r=25:d=3",
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-an",
-                    "-movflags",
-                    "+faststart",
-                    str(out_reel),
-                ]
-                subprocess.run(cmd, capture_output=True, text=True)
-                if out_reel.is_file() and out_reel.stat().st_size > 0:
-                    generate_poster(out_reel, poster_path, at_sec=1.0, ffmpeg_bin=ffmpeg_bin)
-            if not out_reel.is_file() or out_reel.stat().st_size == 0:
-                out_reel.write_bytes(b"")
-                poster_path.write_bytes(b"")
+            if only_bumper_cars and cam_meta:
+                return _record_no_reel(
+                    session_dir,
+                    meta,
+                    reel_opts,
+                    width=target_width,
+                    height=target_height,
+                    fps=target_fps,
+                    reason="No camera video available to detect bumper cars",
+                )
+            return _build_empty_fallback_reel(
+                session_dir,
+                meta,
+                reel_opts,
+                width=target_width,
+                height=target_height,
+                fps=target_fps,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        for p in found:
+            cid = p.stem
+            cam_info[cid] = {"path": p, "offset_sec": 0.0}
+            available_cams.append(cid)
 
-            meta["reel"] = {
-                "path": out_reel.name,
-                "poster_path": poster_path.name,
-                "duration_seconds": 3.0 if out_reel.stat().st_size > 0 else 0.0,
-                "width": DEFAULT_WIDTH,
-                "height": DEFAULT_HEIGHT,
-                "fps": DEFAULT_FPS,
-                "clip_count": 0,
-                "built_at": datetime.now(UTC).isoformat(),
-            }
-            atomic_write_json(session_dir / "session.json", meta)
-            return out_reel
-        else:
-            for p in found:
-                cid = p.stem
-                cam_info[cid] = {"path": p, "offset_sec": 0.0}
-                available_cams.append(cid)
+    if not selected_moments:
+        return _record_no_reel(
+            session_dir,
+            meta,
+            reel_opts,
+            width=target_width,
+            height=target_height,
+            fps=target_fps,
+            reason="No bumper cars detected by any camera",
+        )
 
-    reel_opts = meta.get("reel", {})
+    # Probe each raw camera video once up front
+    cam_durations = {
+        cid: _safe_duration(cam_info[cid]["path"], ffprobe_bin) for cid in available_cams
+    }
     both_cameras = bool(reel_opts.get("both_cameras", False) and len(available_cams) >= 2)
-    crossfade_sec = float(reel_opts.get("crossfade_seconds", DEFAULT_CROSSFADE))
+    session_detected_cams = moments_doc.get("cameras_with_bumper_cars")
 
     clips_dir = session_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -410,73 +562,99 @@ def build_reel(
     clip_paths: list[Path] = []
     clip_durations: list[float] = []
 
-    # Optional intro
-    intro_path_str = reel_opts.get("intro_file")
-    if intro_path_str and Path(intro_path_str).is_file():
-        intro_file = Path(intro_path_str)
-        norm_intro = clips_dir / "clip_intro.mp4"
-        intro_dur = get_duration(intro_file, ffprobe_bin=ffprobe_bin)
-        normalize_clip(
-            source_path=intro_file,
-            out_path=norm_intro,
-            start_sec=0.0,
-            duration_sec=intro_dur,
-            ffmpeg_bin=ffmpeg_bin,
-        )
-        clip_paths.append(norm_intro)
-        clip_durations.append(intro_dur)
+    _append_extra_clip(
+        reel_opts.get("intro_file"),
+        clips_dir / "clip_intro.mp4",
+        clip_paths,
+        clip_durations,
+        width=target_width,
+        height=target_height,
+        fps=target_fps,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+    )
 
-    # Normalize each selected moment
+    used_clips_count = 0
+    # Normalize each selected moment strictly from cameras that detected bumper cars
     for idx, moment in enumerate(selected_moments):
+        if moment.get("active_cameras") is not None:
+            allowed_cams = [cid for cid in moment["active_cameras"] if cid in available_cams]
+        elif only_bumper_cars and isinstance(session_detected_cams, list):
+            allowed_cams = [cid for cid in session_detected_cams if cid in available_cams]
+        else:
+            allowed_cams = available_cams
+
+        if not allowed_cams:
+            continue
+
         m_start = float(moment["start_sec"])
         m_dur = float(moment["duration_sec"])
 
-        best_cam_id = moment.get("best_camera_id") or available_cams[0]
-        if best_cam_id not in available_cams:
-            best_cam_id = available_cams[0]
+        best_cam_id = moment.get("best_camera_id")
+        if best_cam_id not in allowed_cams:
+            best_cam_id = allowed_cams[0]
 
         primary_info = cam_info[best_cam_id]
         primary_start = max(0.0, m_start - primary_info["offset_sec"])
         out_clip = clips_dir / f"clip_{idx + 1:03d}.mp4"
 
-        second_cam_path = None
+        second_cam_path: Path | None = None
         second_start = 0.0
+        second_dur: float | None = None
+        use_both = False
         if both_cameras:
-            other_cams = [cid for cid in available_cams if cid != best_cam_id]
+            other_cams = [cid for cid in allowed_cams if cid != best_cam_id]
             if other_cams:
                 second_cam_id = other_cams[0]
                 sec_info = cam_info[second_cam_id]
                 second_cam_path = sec_info["path"]
                 second_start = max(0.0, m_start - sec_info["offset_sec"])
+                second_dur = cam_durations.get(second_cam_id)
+                use_both = True
 
         normalize_clip(
             source_path=primary_info["path"],
             out_path=out_clip,
             start_sec=primary_start,
             duration_sec=m_dur,
-            both_cameras=both_cameras,
+            width=target_width,
+            height=target_height,
+            fps=target_fps,
+            both_cameras=use_both,
             second_source_path=second_cam_path,
             second_start_sec=second_start,
             ffmpeg_bin=ffmpeg_bin,
+            ffprobe_bin=ffprobe_bin,
+            src_duration=cam_durations.get(best_cam_id),
+            second_src_duration=second_dur,
         )
+        actual_clip_dur = _safe_duration(out_clip, ffprobe_bin) or m_dur
         clip_paths.append(out_clip)
-        clip_durations.append(m_dur)
+        clip_durations.append(actual_clip_dur)
+        used_clips_count += 1
 
-    # Optional outro
-    outro_path_str = reel_opts.get("outro_file")
-    if outro_path_str and Path(outro_path_str).is_file():
-        outro_file = Path(outro_path_str)
-        norm_outro = clips_dir / "clip_outro.mp4"
-        outro_dur = get_duration(outro_file, ffprobe_bin=ffprobe_bin)
-        normalize_clip(
-            source_path=outro_file,
-            out_path=norm_outro,
-            start_sec=0.0,
-            duration_sec=outro_dur,
-            ffmpeg_bin=ffmpeg_bin,
+    if used_clips_count == 0:
+        return _record_no_reel(
+            session_dir,
+            meta,
+            reel_opts,
+            width=target_width,
+            height=target_height,
+            fps=target_fps,
+            reason="No active camera clips with bumper car detections",
         )
-        clip_paths.append(norm_outro)
-        clip_durations.append(outro_dur)
+
+    _append_extra_clip(
+        reel_opts.get("outro_file"),
+        clips_dir / "clip_outro.mp4",
+        clip_paths,
+        clip_durations,
+        width=target_width,
+        height=target_height,
+        fps=target_fps,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+    )
 
     out_reel = session_dir / "reel.mp4"
     join_clips(
@@ -487,8 +665,9 @@ def build_reel(
         ffmpeg_bin=ffmpeg_bin,
     )
 
-    actual_duration = get_duration(out_reel, ffprobe_bin=ffprobe_bin)
-    expected_duration = max(0.0, sum(clip_durations) - (len(clip_durations) - 1) * crossfade_sec)
+    actual_duration = _safe_duration(out_reel, ffprobe_bin)
+    overlap = max(0, len(clip_durations) - 1) * crossfade_sec
+    expected_duration = max(0.0, sum(clip_durations) - overlap)
     diff = abs(actual_duration - expected_duration)
     if diff > 1.5:
         log.warning(
@@ -498,26 +677,24 @@ def build_reel(
             diff,
         )
 
-    # Generate poster.jpg
     poster_path = session_dir / "poster.jpg"
     poster_snap_sec = min(1.0, max(0.0, actual_duration / 2.0))
     generate_poster(out_reel, poster_path, at_sec=poster_snap_sec, ffmpeg_bin=ffmpeg_bin)
 
-    # Clean up temporary clips directory on success
     shutil.rmtree(clips_dir, ignore_errors=True)
 
-    # Update session.json
     reel_info = {
+        "status": "ready",
         "path": out_reel.name,
         "poster_path": poster_path.name,
         "duration_seconds": round(actual_duration, 2),
-        "width": DEFAULT_WIDTH,
-        "height": DEFAULT_HEIGHT,
-        "fps": DEFAULT_FPS,
-        "clip_count": len(selected_moments),
+        "width": target_width,
+        "height": target_height,
+        "fps": target_fps,
+        "clip_count": used_clips_count,
         "built_at": datetime.now(UTC).isoformat(),
     }
-    meta["reel"] = reel_info
+    meta["reel"] = {**reel_opts, **reel_info}
     atomic_write_json(session_dir / "session.json", meta)
     log.info("Built highlight reel %s (%.2fs)", out_reel.name, actual_duration)
     return out_reel

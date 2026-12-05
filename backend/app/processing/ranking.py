@@ -24,7 +24,7 @@ from backend.app.core.atomic import atomic_write_json
 
 log = logging.getLogger("processing.ranking")
 
-DEFAULT_TARGET_REEL_SECONDS = 45.0
+DEFAULT_TARGET_REEL_SECONDS = 30.0
 DEFAULT_MIN_FLOOR_SECONDS = 15.0
 DEFAULT_MIN_GAP_SECONDS = 3.0
 DEFAULT_MAX_PER_EVENT_TYPE = 3
@@ -65,7 +65,7 @@ def effective_duration(moments: list[dict[str, Any]], crossfade_sec: float) -> f
     return max(0.0, raw_sum - overlap_loss)
 
 
-def has_gap_conflict(
+def has_gap_conflict( 
     candidate: dict[str, Any], selected: list[dict[str, Any]], min_gap: float
 ) -> bool:
     """Check if candidate start/end is within min_gap of any selected moment."""
@@ -139,9 +139,13 @@ def select_moments(
     max_per_event_type: int = DEFAULT_MAX_PER_EVENT_TYPE,
     crossfade_seconds: float = DEFAULT_CROSSFADE_SECONDS,
     available_cameras: list[str] | None = None,
+    *,
+    allow_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     """Greedy selection of moments using max-heap with diversity & duration constraints."""
     if not candidates:
+        if not allow_fallback:
+            return []
         return generate_evenly_spaced_clips(
             total_duration, target_seconds, cameras=available_cameras
         )
@@ -178,7 +182,7 @@ def select_moments(
             break
 
     total_eff = effective_duration(selected, crossfade_seconds)
-    if total_eff < min_floor_seconds:
+    if total_eff < min_floor_seconds and allow_fallback:
         log.info(
             "Selected duration %.1fs is below %.1fs floor. Falling back to evenly spaced clips.",
             total_eff,
@@ -218,16 +222,35 @@ def rank_and_select_moments(session_dir: Path, meta: dict[str, Any]) -> Path:
     candidates = data.get("candidates", [])
     total_duration = float(meta.get("duration_seconds") or data.get("total_duration_sec") or 30.0)
 
+    reel_opts = meta.get("reel") or {}
+    only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
+    target_seconds = float(reel_opts.get("target_reel_seconds") or DEFAULT_TARGET_REEL_SECONDS)
+    crossfade_raw = reel_opts.get("crossfade_seconds")
+    crossfade_seconds = (
+        float(crossfade_raw) if crossfade_raw is not None else DEFAULT_CROSSFADE_SECONDS
+    )
+
     cameras = [c["id"] for c in meta.get("cameras", []) if c.get("id")]
+    detected_cams = data.get("cameras_with_bumper_cars")
+    if only_bumper_cars and isinstance(detected_cams, list):
+        if cameras:
+            cameras = [c for c in cameras if c in detected_cams] or detected_cams
+        else:
+            cameras = list(detected_cams)
+
     selected = select_moments(
         candidates=candidates,
         total_duration=total_duration,
+        target_seconds=target_seconds,
+        min_floor_seconds=0.0 if only_bumper_cars else DEFAULT_MIN_FLOOR_SECONDS,
+        crossfade_seconds=crossfade_seconds,
         available_cameras=cameras,
+        allow_fallback=not only_bumper_cars,
     )
 
     data["selected_moments"] = selected
     data["selected_count"] = len(selected)
-    data["reel_target_seconds"] = DEFAULT_TARGET_REEL_SECONDS
+    data["reel_target_seconds"] = target_seconds
 
     atomic_write_json(moments_path, data)
     log.info("Selected %d highlight moments for session %s", len(selected), session_dir.name)

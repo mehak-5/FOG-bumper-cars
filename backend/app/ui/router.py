@@ -211,12 +211,42 @@ def build_router(ctx: AppContext) -> APIRouter:
         return settings_partial(request, settings_values(doc), "Saved. Restart the app to apply.")
 
     # ---------------- history ----------------
+    def _decorate_session(meta: dict[str, Any]) -> dict[str, Any]:
+        item = dict(meta)
+        sid = str(item.get("session_id") or "")
+        sdir: Path | None = None
+        if sid:
+            try:
+                sdir = session_store.session_dir(ctx.cfg.sessions_dir, sid)
+            except InvalidSessionId:
+                sdir = None
+        reel_file = (sdir / "reel.mp4") if sdir else None
+        poster_file = (sdir / "poster.jpg") if sdir else None
+        has_reel = bool(reel_file and reel_file.is_file() and reel_file.stat().st_size > 0)
+        has_poster = bool(poster_file and poster_file.is_file() and poster_file.stat().st_size > 0)
+        share_data = item.get("share") if isinstance(item.get("share"), dict) else {}
+        has_share = bool(has_reel and share_data.get("token") and not share_data.get("revoked"))
+        share_url = ""
+        if has_share:
+            url_path = str(share_data.get("url_path") or f"/r/{share_data['token']}")
+            tunnel_url = ctx.tunnel.public_url if ctx.tunnel and ctx.tunnel.public_url else ""
+            if tunnel_url:
+                share_url = f"{tunnel_url.rstrip('/')}{url_path}"
+            else:
+                share_url = f"http://127.0.0.1:{ctx.cfg.server.public_port}{url_path}"
+        item["_has_reel"] = has_reel
+        item["_has_poster"] = has_poster
+        item["_has_share"] = has_share
+        item["_share_url"] = share_url
+        return item
+
     async def history_partial(request: Request, msg: str = "", kind: str = "ok") -> HTMLResponse:
         sessions = await asyncio.to_thread(session_store.list_sessions, ctx.cfg.sessions_dir)
+        decorated = await asyncio.to_thread(lambda: [_decorate_session(s) for s in sessions])
         return templates.TemplateResponse(
             request,
             "history_rows.html",
-            {"sessions": sessions, "message": msg, "message_kind": kind},
+            {"sessions": decorated, "message": msg, "message_kind": kind},
         )
 
     def session_path(session_id: str) -> Path:
@@ -262,5 +292,24 @@ def build_router(ctx: AppContext) -> APIRouter:
         atomic_write_json(path / "session.json", meta)
         await ctx.bus.publish(Events.PROCESSING_QUEUED, {"session_id": session_id})
         return await history_partial(request, "Queued for processing.")
+
+    @router.post("/history/{session_id}/share", response_class=HTMLResponse)
+    async def history_share(request: Request, session_id: str) -> HTMLResponse:
+        session_path(session_id)
+        if ctx.share is None:
+            return await history_partial(request, "Share service unavailable.", "error")
+        try:
+            ctx.share.create_share(session_id)
+        except ValueError as err:
+            return await history_partial(request, str(err), "error")
+        return await history_partial(request, "Share link created.")
+
+    @router.post("/history/{session_id}/unshare", response_class=HTMLResponse)
+    async def history_unshare(request: Request, session_id: str) -> HTMLResponse:
+        session_path(session_id)
+        if ctx.share is None:
+            return await history_partial(request, "Share service unavailable.", "error")
+        ctx.share.revoke_share(session_id)
+        return await history_partial(request, "Share link revoked.")
 
     return router

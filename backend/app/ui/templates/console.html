@@ -28,6 +28,23 @@
 </label>
 
 <p>Disk: <span id="disk">{% if state.disk_free_gb is not none %}{{ "%.1f"|format(state.disk_free_gb) }} GB free{% else %}checking…{% endif %}</span></p>
+<p><small id="processing-status"></small></p>
+
+<article id="reel-card" class="reel-card" hidden>
+  <header><strong>Latest Highlight Reel</strong> <small id="latest-reel-id"></small></header>
+  <div class="reel-drawer">
+    <div>
+      <video id="latest-reel-video" controls playsinline preload="metadata" width="480"></video>
+      <div class="reel-actions">
+        <a id="latest-reel-download" role="button" class="outline" download>Download MP4</a>
+      </div>
+    </div>
+    <div id="latest-share-box" class="qr-box" hidden>
+      <img id="latest-reel-qr" alt="Share QR code" width="160" height="160">
+      <a id="latest-share-url" target="_blank" rel="noopener noreferrer"></a>
+    </div>
+  </div>
+</article>
 
 <h4>Events</h4>
 <ul id="notices" class="notices"></ul>

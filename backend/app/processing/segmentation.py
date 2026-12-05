@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from backend.app.core.atomic import atomic_write_json
+from backend.app.processing.extraction import is_bumper_car_class
 
 log = logging.getLogger("processing.segmentation")
 
@@ -28,6 +29,8 @@ PRE_PAD_SECONDS = 1.5
 POST_PAD_SECONDS = 1.5
 MIN_MOMENT_SECONDS = 2.0
 MAX_MOMENT_SECONDS = 8.0
+MAX_DETECTION_GAP_SECONDS = 1.0
+MIN_STRICT_MOMENT_SECONDS = 0.4
 
 
 @dataclass
@@ -44,6 +47,7 @@ class MomentCandidate:
     camera_agreement: float
     confidence_score: float
     best_camera_id: str | None = None
+    active_cameras: list[str] | None = None
 
 
 def compute_iou(
@@ -275,11 +279,53 @@ def merge_and_clamp_intervals(
     return results
 
 
+def _split_contiguous_spans(
+    timestamps: list[float], max_gap: float = MAX_DETECTION_GAP_SECONDS
+) -> list[list[float]]:
+    """Group sorted detection timestamps into contiguous active spans without large gaps."""
+    if not timestamps:
+        return []
+    spans: list[list[float]] = [[timestamps[0]]]
+    for t in timestamps[1:]:
+        if t - spans[-1][-1] <= max_gap:
+            spans[-1].append(t)
+        else:
+            spans.append([t])
+    return spans
+
+
+def _pick_tight_span(
+    cam_df: pd.DataFrame, peak_sec: float, max_gap: float = MAX_DETECTION_GAP_SECONDS
+) -> tuple[float, float] | None:
+    """Return tight (start, end) covering contiguous detections near peak_sec."""
+    times = sorted(float(t) for t in cam_df["ride_time_sec"].tolist())
+    valid_spans = [sp for sp in _split_contiguous_spans(times, max_gap=max_gap) if len(sp) >= 2]
+    if not valid_spans:
+        return None
+    best_span = min(
+        valid_spans,
+        key=lambda sp: (
+            0
+            if sp[0] <= peak_sec <= sp[-1]
+            else min(abs(peak_sec - sp[0]), abs(peak_sec - sp[-1])),
+            -len(sp),
+        ),
+    )
+    start_t = round(best_span[0], 2)
+    end_t = round(best_span[-1], 2)
+    if end_t - start_t < MIN_STRICT_MOMENT_SECONDS:
+        return None
+    return start_t, end_t
+
+
 def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
     """Analyze detections.parquet and write candidate moments to moments.json."""
     parquet_path = session_dir / "detections.parquet"
     out_moments = session_dir / "moments.json"
     duration = float(meta.get("duration_seconds") or 30.0)
+    reel_opts = meta.get("reel") or {}
+    only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
+    target_classes = reel_opts.get("target_classes")
 
     if parquet_path.is_file():
         try:
@@ -288,6 +334,29 @@ def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
             df = pd.DataFrame()
     else:
         df = pd.DataFrame()
+
+    if only_bumper_cars and not df.empty and "class_name" in df.columns:
+        df = df[df["class_name"].apply(lambda c: is_bumper_car_class(c, target_classes))].copy()
+
+    detected_cams = (
+        sorted(df["camera_id"].dropna().astype(str).unique().tolist())
+        if not df.empty and "camera_id" in df.columns
+        else []
+    )
+
+    if only_bumper_cars and df.empty:
+        doc = {
+            "session_id": meta.get("session_id"),
+            "total_duration_sec": duration,
+            "candidate_count": 0,
+            "candidates": [],
+            "selected_moments": [],
+            "bumper_car_detected": False,
+            "cameras_with_bumper_cars": [],
+        }
+        atomic_write_json(out_moments, doc)
+        log.info("No bumper cars detected in %s; skipping moments", out_moments.name)
+        return out_moments
 
     if not df.empty and "ride_time_sec" in df.columns:
         max_t = max(duration, float(df["ride_time_sec"].max()))
@@ -306,12 +375,22 @@ def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
         raw_intervals.append((start, end, t_peak, p))
 
     intervals = merge_and_clamp_intervals(raw_intervals, max_t)
+    if only_bumper_cars and not intervals and not df.empty:
+        # Ensure steady bumper car detections still form candidate intervals
+        for span in _split_contiguous_spans(sorted(float(t) for t in df["ride_time_sec"].tolist())):
+            if len(span) >= 2 and span[-1] - span[0] >= MIN_STRICT_MOMENT_SECONDS:
+                s_t = round(span[0], 2)
+                e_t = round(min(span[-1], span[0] + MAX_MOMENT_SECONDS), 2)
+                mid = round((s_t + e_t) / 2.0, 2)
+                p_idx = min(max(0, int(mid)), max(0, len(bins) - 1))
+                intervals.append((s_t, e_t, mid, p_idx))
 
     candidates: list[MomentCandidate] = []
     norm_densities = normalize_signal([b["object_count"] for b in bins])
     norm_motions = normalize_signal([b["speed"] for b in bins])
+    seen_windows: set[tuple[str | None, float, float]] = set()
 
-    for i, (start, end, peak, p_idx) in enumerate(intervals):
+    for start, end, peak, p_idx in intervals:
         bin_data = bins[p_idx] if p_idx < len(bins) else {}
         event_type, event_score = classify_event(bin_data)
         d_score = norm_densities[p_idx] if p_idx < len(norm_densities) else 0.5
@@ -319,20 +398,55 @@ def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
         c_score = float(bin_data.get("avg_confidence", 0.75))
         a_score = float(bin_data.get("camera_agreement", 0.5))
 
-        best_cam = None
+        best_cam: str | None = None
+        active_cams: list[str] | None = None
+        cand_start, cand_end = start, end
+
         if not df.empty and "camera_id" in df.columns:
             sub = df[(df["ride_time_sec"] >= start) & (df["ride_time_sec"] <= end)]
-            if not sub.empty:
+            if sub.empty:
+                if only_bumper_cars:
+                    continue
+            else:
                 counts = sub["camera_id"].value_counts()
-                if not counts.empty:
+                if only_bumper_cars:
+                    # Pick best camera whose detections form a valid contiguous span
+                    chosen_span: tuple[float, float] | None = None
+                    for cam_name in counts.index.astype(str):
+                        cam_sub = sub[sub["camera_id"] == cam_name]
+                        tight = _pick_tight_span(cam_sub, peak)
+                        if tight is not None:
+                            best_cam = cam_name
+                            chosen_span = tight
+                            break
+                    if best_cam is None or chosen_span is None:
+                        continue
+                    cand_start, cand_end = chosen_span
+                    win_sub = sub[
+                        (sub["ride_time_sec"] >= cand_start - 0.25)
+                        & (sub["ride_time_sec"] <= cand_end + 0.25)
+                    ]
+                    win_counts = win_sub["camera_id"].value_counts()
+                    other_active = [
+                        str(c) for c, cnt in win_counts.items() if str(c) != best_cam and cnt >= 2
+                    ]
+                    active_cams = [best_cam, *other_active]
+                elif not counts.empty:
                     best_cam = str(counts.index[0])
+        elif only_bumper_cars:
+            continue
+
+        dedup_key = (best_cam, cand_start, cand_end)
+        if dedup_key in seen_windows:
+            continue
+        seen_windows.add(dedup_key)
 
         candidates.append(
             MomentCandidate(
-                id=f"moment_{i + 1:03d}",
-                start_sec=start,
-                end_sec=end,
-                duration_sec=round(end - start, 2),
+                id=f"moment_{len(candidates) + 1:03d}",
+                start_sec=cand_start,
+                end_sec=cand_end,
+                duration_sec=round(cand_end - cand_start, 2),
                 peak_sec=peak,
                 event_type=event_type,
                 event_score=round(event_score, 3),
@@ -341,6 +455,7 @@ def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
                 camera_agreement=round(a_score, 3),
                 confidence_score=round(c_score, 3),
                 best_camera_id=best_cam,
+                active_cameras=active_cams,
             )
         )
 
@@ -350,6 +465,8 @@ def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
         "candidate_count": len(candidates),
         "candidates": [asdict(c) for c in candidates],
         "selected_moments": [],
+        "bumper_car_detected": bool(candidates) if only_bumper_cars else True,
+        "cameras_with_bumper_cars": detected_cams,
     }
 
     atomic_write_json(out_moments, doc)

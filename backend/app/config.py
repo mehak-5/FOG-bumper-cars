@@ -131,6 +131,21 @@ class RawCamera(BaseModel):
         return v
 
 
+class ReelConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    both_cameras: bool = False
+    crossfade_seconds: float = Field(default=0.3, ge=0.0, le=3.0)
+    target_reel_seconds: float = Field(default=45.0, ge=5.0, le=300.0)
+    width: int = Field(default=1280, ge=320)
+    height: int = Field(default=720, ge=240)
+    fps: int = Field(default=25, ge=1, le=120)
+    intro_file: str | None = None
+    outro_file: str | None = None
+    only_bumper_cars: bool = True
+    target_classes: list[str] | None = None
+
+
 class VenueFile(BaseModel):
     """Schema of venue.yaml itself (what is validated and what the UI writes back)."""
 
@@ -141,6 +156,7 @@ class VenueFile(BaseModel):
     trigger: TriggerConfig = Field(default_factory=TriggerConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
+    reel: ReelConfig = Field(default_factory=ReelConfig)
     cameras: list[RawCamera] = Field(default_factory=list)
 
 
@@ -159,6 +175,7 @@ class AppConfig(BaseModel):
     sessions_dir: Path
     cameras: list[CameraConfig]
     disk_warn_gb: float
+    reel: ReelConfig = Field(default_factory=ReelConfig)
 
 
 class ConfigError(ValueError):
@@ -171,6 +188,13 @@ def _source_key(src: Source) -> str | None:
     if isinstance(src, WebcamSource):
         return f"webcam:{src.index if src.index is not None else src.name}"
     return None  # file sources may legitimately repeat (dev loops)
+
+
+def _resolve_optional_path(value: str | None, app_root: Path) -> str | None:
+    if not value or not value.strip():
+        return None
+    p = Path(value.strip())
+    return str(p if p.is_absolute() else (app_root / p).resolve())
 
 
 def load_config(path: str | Path, app_root: str | Path, data_root: str | Path) -> AppConfig:
@@ -218,6 +242,12 @@ def load_config(path: str | Path, app_root: str | Path, data_root: str | Path) -
         seen.add(key)
 
     sessions = Path(doc.storage.sessions_dir)
+    reel = doc.reel.model_copy(
+        update={
+            "intro_file": _resolve_optional_path(doc.reel.intro_file, app_root),
+            "outro_file": _resolve_optional_path(doc.reel.outro_file, app_root),
+        }
+    )
     return AppConfig(
         venue=doc.venue,
         recording=recording,
@@ -226,6 +256,7 @@ def load_config(path: str | Path, app_root: str | Path, data_root: str | Path) -
         sessions_dir=sessions if sessions.is_absolute() else data_root / sessions,
         cameras=cameras,
         disk_warn_gb=doc.storage.disk_warn_gb,
+        reel=reel,
     )
 
 

@@ -6,7 +6,7 @@ can never overlap.
 """
 
 from __future__ import annotations
-
+from collections.abc import Callable
 import asyncio
 import contextlib
 import logging
@@ -47,12 +47,19 @@ class Session:
 def _now() -> datetime:
     return datetime.now(UTC)
 
-
+#hr new ride ki unique id bnata h
+#hlps in saving every ride video into separate folder
 def make_session_id(now: datetime | None = None) -> str:
     return f"{(now or datetime.now()):%Y%m%d_%H%M%S}_{secrets.token_hex(3)}"
 
-
-def write_metadata(s: Session, status: str, reason: str | None = None, notes: str = "") -> None:
+#ride ki details session.json file m likhta h
+def write_metadata(
+    s: Session,
+    status: str,
+    reason: str | None = None,
+    notes: str = "",
+    reel: dict[str, Any] | None = None,
+) -> None:
     end = None if status == RECORDING else _now()
     cameras = []
     for c in s.cameras:
@@ -62,19 +69,19 @@ def write_metadata(s: Session, status: str, reason: str | None = None, notes: st
             round(c.first_frame_at - s.started_wall, 3) if c.first_frame_at is not None else None
         )
         cameras.append(d)
-    atomic_write_json(
-        s.dir / "session.json",
-        {
-            "session_id": s.id,
-            "status": status,
-            "start_time": s.started_at.isoformat(),
-            "end_time": end.isoformat() if end else None,
-            "duration_seconds": round((end - s.started_at).total_seconds(), 2) if end else None,
-            "stop_reason": reason,
-            "notes": notes,
-            "cameras": cameras,
-        },
-    )
+    doc: dict[str, Any] = {
+        "session_id": s.id,
+        "status": status,
+        "start_time": s.started_at.isoformat(),
+        "end_time": end.isoformat() if end else None,
+        "duration_seconds": round((end - s.started_at).total_seconds(), 2) if end else None,
+        "stop_reason": reason,
+        "notes": notes,
+        "cameras": cameras,
+    }
+    if reel is not None:
+        doc["reel"] = reel
+    atomic_write_json(s.dir / "session.json", doc)
 
 
 class RecorderManager:
@@ -174,6 +181,8 @@ class RecorderManager:
         await self.bus.publish(Events.APP_NOTICE, {"level": level, "text": text})
 
     # ---------------- commands ----------------
+    #recording start krne ka master switch
+    #execute once operator press the start button
     async def start_ride(self) -> None:
         async with self._lock:
             try:
@@ -187,7 +196,7 @@ class RecorderManager:
                     await self.bus.publish(
                         Events.RIDE_FINISHED, {"session_id": None, "status": "failed"}
                     )
-
+#it ends recording when the time runs out or operator presses stop
     async def end_ride(self, data: dict[str, Any] | None = None) -> None:
         data = data or {}
         reason = data.get("reason", "trigger")
@@ -299,9 +308,13 @@ class RecorderManager:
         if limit:
             session.timer = asyncio.create_task(self._time_limit(session, limit))
         self.ride = RECORDING
-        write_metadata(session, RECORDING)  # leaves a trace even after a hard crash
+        # leaves a trace even after a hard crash
+        write_metadata(session, RECORDING, reel=self._reel_meta())
         self._notify()
         await self.bus.publish(Events.RIDE_STARTED, {"session_id": sid})
+
+    def _reel_meta(self) -> dict[str, Any]:
+        return self.cfg.reel.model_dump(exclude_none=True)
 
     async def _time_limit(self, session: Session, seconds: float) -> None:
         await asyncio.sleep(seconds)
@@ -329,7 +342,7 @@ class RecorderManager:
         done = sum(1 for c in s.cameras if c.status == "completed")
         status = "completed" if done == len(s.cameras) else ("partial" if done else "failed")
         try:
-            write_metadata(s, status, reason, self.notes)
+            write_metadata(s, status, reason, self.notes, reel=self._reel_meta())
         except OSError:
             log.exception("Could not write session.json for %s", s.id)
         self._last_cameras = [asdict(c.state()) for c in s.cameras]

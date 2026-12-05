@@ -222,3 +222,53 @@ def test_quit_button_is_hidden_until_the_desktop_shell_enables_it(client):
     html = client.get("/").text
     assert 'id="btn-quit"' in html and "hidden" in html.split('id="btn-quit"')[1].split(">")[0]
     assert "/static/js/desktop.js" in html
+
+
+def test_console_has_hidden_reel_card(client):
+    html = client.get("/").text
+    assert 'id="processing-status"' in html
+    assert 'id="reel-card"' in html and "hidden" in html.split('id="reel-card"')[1].split(">")[0]
+    assert 'id="latest-reel-video"' in html
+    assert 'id="latest-reel-qr"' in html
+
+
+def test_history_reel_playback_poster_and_qr_share(client, ctx):
+    d = make_session(
+        ctx,
+        processing={"status": "done"},
+        reel={"path": "reel.mp4", "poster_path": "poster.jpg", "duration_seconds": 5.7},
+    )
+    (d / "reel.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+    (d / "poster.jpg").write_bytes(b"\xff\xd8\xff\xe0poster-jpeg-bytes\xff\xd9")
+
+    rows = client.get("/history/rows").text
+    assert "ready (5.7s)" in rows
+    assert f"/api/sessions/{VALID_ID}/reel" in rows
+    assert f"/api/sessions/{VALID_ID}/reel?download=1" in rows
+    assert f"/api/sessions/{VALID_ID}/poster" in rows
+    assert "Create QR share" in rows
+
+    history_page = client.get("/history").text
+    assert 'id="reel-modal"' in history_page
+
+    r_dl = client.get(f"/api/sessions/{VALID_ID}/reel?download=1")
+    assert r_dl.status_code == 200
+    assert "attachment" in r_dl.headers.get("content-disposition", "")
+
+    r_poster = client.get(f"/api/sessions/{VALID_ID}/poster")
+    assert r_poster.status_code == 200
+    assert r_poster.headers["content-type"].startswith("image/jpeg")
+
+    r_share = client.post(f"/history/{VALID_ID}/share", headers=ORIGIN)
+    assert r_share.status_code == 200
+    assert "Share link created." in r_share.text
+    assert f"/api/sessions/{VALID_ID}/qr" in r_share.text
+
+    r_qr = client.get(f"/api/sessions/{VALID_ID}/qr")
+    assert r_qr.status_code == 200
+    assert r_qr.headers["content-type"].startswith("image/png")
+
+    r_unshare = client.post(f"/history/{VALID_ID}/unshare", headers=ORIGIN)
+    assert r_unshare.status_code == 200
+    assert "Share link revoked." in r_unshare.text
+    assert "Create QR share" in r_unshare.text

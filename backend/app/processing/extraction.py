@@ -8,6 +8,8 @@ Saves detections to detections.parquet.
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,6 +22,33 @@ log = logging.getLogger("processing.extraction")
 DEFAULT_CONF = 0.35
 DEFAULT_FRAME_STRIDE = 3
 DEFAULT_TRACKER = "bytetrack.yaml"
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent.parent / "models" / "best.pt"
+DEFAULT_BUMPER_CAR_CLASSES = (
+    "car_0",
+    "bumper_car",
+    "bumper-car",
+    "bumper car",
+    "bumpercar",
+    "car",
+)
+
+
+def normalize_class_name(name: Any) -> str:
+    """Normalize class label for reliable case/separator matching."""
+    return str(name or "").strip().lower().replace("_", " ").replace("-", " ")
+
+
+def is_bumper_car_class(
+    name: Any,
+    target_classes: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Return True only if label matches configured bumper-car classes."""
+    allowed = target_classes if target_classes is not None else DEFAULT_BUMPER_CAR_CLASSES
+    normalized_allowed = {normalize_class_name(c) for c in allowed if str(c).strip()}
+    if not normalized_allowed:
+        return True
+    return normalize_class_name(name) in normalized_allowed
+
 
 DETECTIONS_COLUMNS = [
     "camera_id",
@@ -68,6 +97,24 @@ class DummyDetector:
         pass
 
 
+def _ensure_yolo_config_dir() -> None:
+    """Fall back to temp dir if default Roaming AppData config path is unwritable."""
+    if "YOLO_CONFIG_DIR" in os.environ:
+        return
+    appdata = os.environ.get("APPDATA")
+    target = Path(appdata) / "Ultralytics" if appdata else None
+    try:
+        if target is not None:
+            target.mkdir(parents=True, exist_ok=True)
+            if os.access(target, os.W_OK):
+                return
+    except OSError:
+        pass
+    fallback = Path(tempfile.gettempdir()) / "ultralytics"
+    fallback.mkdir(parents=True, exist_ok=True)
+    os.environ["YOLO_CONFIG_DIR"] = str(fallback)
+
+
 class YOLODetector:
     """Ultralytics YOLO wrapper with ByteTrack tracking."""
 
@@ -76,16 +123,21 @@ class YOLODetector:
         model_path: str | Path = "backend/models/best.pt",
         conf: float = DEFAULT_CONF,
         tracker: str = DEFAULT_TRACKER,
+        allowed_classes: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> None:
         p = Path(model_path)
+        if not p.is_file() and p == Path("backend/models/best.pt") and DEFAULT_MODEL_PATH.is_file():
+            p = DEFAULT_MODEL_PATH
         if not p.is_file():
             raise FileNotFoundError(
                 f"Model weights not found at {p}. Place weights in backend/models/"
             )
+        _ensure_yolo_config_dir()
         from ultralytics import YOLO
 
         self.conf = conf
         self.tracker = tracker
+        self.allowed_classes = allowed_classes
         self.model = YOLO(str(p))
 
     def track_frame(self, frame: Any) -> list[DetectionBox]:
@@ -113,6 +165,10 @@ class YOLODetector:
             track_id = int(box.id[0]) if box.id is not None else -1
             class_id = int(box.cls[0]) if box.cls is not None else 0
             class_name = str(names.get(class_id, class_id))
+            if self.allowed_classes is not None and not is_bumper_car_class(
+                class_name, self.allowed_classes
+            ):
+                continue
             xyxy = [float(v) for v in box.xyxy[0]]
 
             boxes_out.append(
@@ -231,17 +287,8 @@ def extract_session_detections(
 ) -> Path:
     """Extract detections for all cameras in session and save detections.parquet."""
     out_parquet = session_dir / "detections.parquet"
-    if detector is None:
-        model_path = Path("backend/models/best.pt")
-        if model_path.is_file():
-            detector = YOLODetector(model_path)
-        else:
-            log.warning("YOLO weights not found at %s - using fallback detector", model_path)
-            detector = DummyDetector()
-
     cameras = meta.get("cameras", [])
-    all_records: list[dict[str, Any]] = []
-
+    valid_cams: list[tuple[str, Path, float]] = []
     for cam in cameras:
         cam_id = cam.get("id")
         file_name = cam.get("file")
@@ -251,26 +298,46 @@ def extract_session_detections(
         if not video_path.is_file():
             log.warning("Video file missing for camera %s: %s", cam_id, video_path)
             continue
+        valid_cams.append((cam_id, video_path, float(cam.get("offset_sec") or 0.0)))
 
-        offset = float(cam.get("offset_sec") or 0.0)
-        recs = extract_camera_video(
-            video_path=video_path,
-            camera_id=cam_id,
-            offset_sec=offset,
-            detector=detector,
-            frame_stride=frame_stride,
-        )
-        all_records.extend(recs)
+    all_records: list[dict[str, Any]] = []
+    if valid_cams:
+        reel_opts = meta.get("reel") or {}
+        only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
+        target_classes = reel_opts.get("target_classes")
+        if detector is None:
+            model_path = (
+                DEFAULT_MODEL_PATH
+                if DEFAULT_MODEL_PATH.is_file()
+                else Path("backend/models/best.pt")
+            )
+            if model_path.is_file():
+                allowed = (
+                    target_classes
+                    if target_classes is not None
+                    else (DEFAULT_BUMPER_CAR_CLASSES if only_bumper_cars else None)
+                )
+                detector = YOLODetector(model_path, allowed_classes=allowed)
+            else:
+                log.warning("YOLO weights not found at %s - using fallback detector", model_path)
+                detector = DummyDetector()
+
+        for cam_id, video_path, offset in valid_cams:
+            recs = extract_camera_video(
+                video_path=video_path,
+                camera_id=cam_id,
+                offset_sec=offset,
+                detector=detector,
+                frame_stride=frame_stride,
+            )
+            all_records.extend(recs)
 
     if all_records:
         df = pd.DataFrame(all_records)
+        # Sort deterministically by ride time, then camera, then track_id
+        df = df.sort_values(by=["ride_time_sec", "camera_id", "track_id"]).reset_index(drop=True)
     else:
         df = make_empty_detections_df()
-
-    # Sort deterministically by ride time, then camera, then track_id
-    if not df.empty:
-        df.sort_values(by=["ride_time_sec", "camera_id", "track_id"], inplace=True)
-        df.reset_index(drop=True, inplace=True)
 
     df.to_parquet(out_parquet, engine="pyarrow", index=False)
     log.info("Wrote %d detections to %s", len(df), out_parquet.name)

@@ -15,6 +15,7 @@ let state: AppState | null = null;
 let readiness: Record<string, CameraReadiness> = {};
 let timerHandle: number | undefined;
 let lastRideState: string = "idle";
+let tunnelUrl: string = "";
 const activeFeeds: Set<string> = new Set();
 
 const socket = new OperatorSocket(onMessage, setConnectionBadge, () => socket.send("state.get"));
@@ -41,6 +42,62 @@ function stopCameraStream(id: string): void {
   }
   activeFeeds.delete(id);
   if (state) renderFeedButtons(state);
+}
+
+function updateProcessingStatus(sessionId: string, status: string, percent?: number | null): void {
+  const el = document.getElementById("processing-status");
+  if (!el) return;
+  const pct = typeof percent === "number" ? ` (${Math.round(percent)}%)` : "";
+  el.textContent = `Processing ${sessionId}: ${status}${pct}`;
+}
+
+function showLatestReel(sessionId: string): void {
+  const card = document.getElementById("reel-card");
+  const title = document.getElementById("latest-reel-id");
+  const video = document.getElementById("latest-reel-video") as HTMLVideoElement | null;
+  const dlLink = document.getElementById("latest-reel-download") as HTMLAnchorElement | null;
+  const shareBox = document.getElementById("latest-share-box");
+  if (card && card.dataset.sessionId !== sessionId && shareBox) {
+    shareBox.hidden = true;
+  }
+  if (title) title.textContent = sessionId;
+  if (video) {
+    video.poster = `/api/sessions/${sessionId}/poster?t=${Date.now()}`;
+    video.src = `/api/sessions/${sessionId}/reel?t=${Date.now()}`;
+  }
+  if (dlLink) {
+    dlLink.href = `/api/sessions/${sessionId}/reel?download=1`;
+    dlLink.download = `${sessionId}_reel.mp4`;
+  }
+  if (card) {
+    card.dataset.sessionId = sessionId;
+    card.hidden = false;
+  }
+}
+
+function resolveShareUrl(rawUrl: string): string {
+  if (!rawUrl.startsWith("/")) return rawUrl;
+  if (tunnelUrl) return `${tunnelUrl.replace(/\/$/, "")}${rawUrl}`;
+  const proto = window.location.protocol === "https:" ? "https:" : "http:";
+  return `${proto}//127.0.0.1:8001${rawUrl}`;
+}
+
+function showLatestShare(sessionId: string, url: string): void {
+  const card = document.getElementById("reel-card");
+  const shareBox = document.getElementById("latest-share-box");
+  const qr = document.getElementById("latest-reel-qr") as HTMLImageElement | null;
+  const urlEl = document.getElementById("latest-share-url") as HTMLAnchorElement | null;
+  const resolved = resolveShareUrl(url);
+  if (qr) qr.src = `/api/sessions/${sessionId}/qr?t=${Date.now()}`;
+  if (urlEl) {
+    urlEl.href = resolved;
+    urlEl.textContent = resolved;
+  }
+  if (shareBox) shareBox.hidden = false;
+  if (card) {
+    card.dataset.sessionId = sessionId;
+    card.hidden = false;
+  }
 }
 
 function onMessage(msg: ServerMessage): void {
@@ -75,6 +132,31 @@ function onMessage(msg: ServerMessage): void {
     }
     case "app.quit":
       addNotice({ level: "info", text: "Application is closing." });
+      break;
+    case "processing.progress":
+      updateProcessingStatus(msg.payload.session_id, msg.payload.status, msg.payload.percent);
+      break;
+    case "reel.ready":
+      showLatestReel(msg.payload.session_id);
+      addNotice({ level: "info", text: `Reel ready: ${msg.payload.session_id}` });
+      break;
+    case "tunnel.status":
+      tunnelUrl = msg.payload.up && msg.payload.url ? msg.payload.url : "";
+      {
+        const link = document.getElementById("latest-share-url") as HTMLAnchorElement | null;
+        if (link && link.getAttribute("href") && tunnelUrl) {
+          try {
+            const u = new URL(link.href);
+            const updated = `${tunnelUrl.replace(/\/$/, "")}${u.pathname}`;
+            link.href = updated;
+            link.textContent = updated;
+          } catch {}
+        }
+      }
+      break;
+    case "share.created":
+      showLatestShare(msg.payload.session_id, msg.payload.url);
+      addNotice({ level: "info", text: `Share link ready: ${resolveShareUrl(msg.payload.url)}` });
       break;
     case "error":
       addNotice({ level: "error", text: msg.payload.message });
@@ -235,6 +317,12 @@ function wire(): void {
     },
     true,
   );
+  void fetch("/api/tunnel/status")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (d?.up && d?.url) tunnelUrl = d.url;
+    })
+    .catch(() => {});
   socket.connect();
 }
 

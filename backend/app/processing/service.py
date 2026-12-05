@@ -217,7 +217,15 @@ class ProcessingService:
                     "percent": 100.0,
                 },
             )
-            await self.bus.publish(Events.REEL_READY, {"session_id": session_id})
+            try:
+                reel_file = session_dir(self.sessions_dir, session_id) / "reel.mp4"
+                has_reel = reel_file.is_file()
+            except Exception:
+                has_reel = False
+            if has_reel:
+                await self.bus.publish(Events.REEL_READY, {"session_id": session_id})
+            else:
+                log.info("Session %s finished without reel (no bumper cars detected)", session_id)
         elif mtype == "failed":
             await self.bus.publish(
                 Events.PROCESSING_FAILED,

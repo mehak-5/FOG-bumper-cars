@@ -6,6 +6,7 @@ from backend.app.config import (
     CameraConfig,
     FileSource,
     RecordingConfig,
+    ReelConfig,
     ServerConfig,
     TriggerConfig,
     VenueInfo,
@@ -263,3 +264,20 @@ async def test_kill_all_kills_running_processes(tmp_path):
     e.mgr.kill_all()
     assert all(p.killed for p in e.spawner.procs.values())
     await e.mgr.end_ride()
+
+
+async def test_reel_config_propagates_to_session_json(tmp_path):
+    e = Env(tmp_path)
+    e.mgr.cfg = e.mgr.cfg.model_copy(
+        update={
+            "reel": ReelConfig(both_cameras=True, crossfade_seconds=0.5, target_reel_seconds=25.0)
+        }
+    )
+    await e.mgr.start_ride()
+    d = next(e.mgr.cfg.sessions_dir.iterdir())
+    assert json.loads((d / "session.json").read_text())["reel"]["both_cameras"] is True
+    await e.mgr.end_ride()
+    meta = json.loads((d / "session.json").read_text())
+    assert meta["reel"]["both_cameras"] is True
+    assert meta["reel"]["crossfade_seconds"] == 0.5
+    assert meta["reel"]["target_reel_seconds"] == 25.0

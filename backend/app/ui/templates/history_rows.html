@@ -3,13 +3,40 @@
 <p>No rides recorded yet.</p>
 {% else %}
 <table>
-  <thead><tr><th>Started</th><th>Duration</th><th>Status</th><th>Cameras</th><th>Notes</th><th></th></tr></thead>
+  <thead><tr><th>Started</th><th>Duration</th><th>Status</th><th>Reel</th><th>Cameras</th><th>Notes</th><th></th></tr></thead>
   <tbody>
     {% for s in sessions %}
     <tr>
       <td>{{ s.start_time[:19]|replace("T", " ") }}</td>
       <td>{% if s.duration_seconds is not none %}{{ "%.0f"|format(s.duration_seconds) }}s{% else %}-{% endif %}</td>
       <td><span class="badge" data-status="{{ s.status }}">{{ s.status }}</span></td>
+      <td>
+        {% set proc_status = (s.processing.status if s.processing else None) %}
+        {% if s._has_reel %}
+          <span class="badge" data-status="completed">ready{% if s.reel and s.reel.duration_seconds is not none %} ({{ "%.1f"|format(s.reel.duration_seconds) }}s){% endif %}</span>
+          <div class="reel-actions">
+            <button type="button" class="outline js-open-reel"
+                    data-session-id="{{ s.session_id }}"
+                    data-reel-url="/api/sessions/{{ s.session_id }}/reel"
+                    data-poster-url="{% if s._has_poster %}/api/sessions/{{ s.session_id }}/poster{% endif %}"
+                    data-has-share="{{ 'true' if s._has_share else 'false' }}"
+                    data-share-url="{{ s._share_url }}"
+                    {% if s._has_share %}data-qr-url="/api/sessions/{{ s.session_id }}/qr"{% endif %}>Watch &amp; QR</button>
+            <a role="button" class="outline" href="/api/sessions/{{ s.session_id }}/reel?download=1" download="{{ s.session_id }}_reel.mp4">Download</a>
+            {% if s._has_share %}
+              <button class="outline secondary" hx-post="/history/{{ s.session_id }}/unshare" hx-target="#history">Revoke share</button>
+            {% else %}
+              <button class="outline" hx-post="/history/{{ s.session_id }}/share" hx-target="#history">Create QR share</button>
+            {% endif %}
+          </div>
+        {% elif s.reel and s.reel.status == "no_bumper_cars" %}
+          <span class="badge" data-status="no_bumper_cars" title="{{ s.reel.skipped_reason or '' }}">no bumper cars</span>
+        {% elif proc_status %}
+          <span class="badge" data-status="{{ proc_status }}">{{ proc_status }}</span>
+        {% else %}
+          -
+        {% endif %}
+      </td>
       <td>{% for c in s.cameras %}<small>{{ c.id }}: {{ c.status }}</small><br>{% endfor %}</td>
       <td>{{ s.notes }}</td>
       <td class="actions">

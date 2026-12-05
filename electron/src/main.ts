@@ -2,7 +2,7 @@
 // a window on http://127.0.0.1:<port>/. Nothing else.
 import fs from "node:fs";
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import {
   BackendProcess,
   baseUrl,
@@ -31,8 +31,13 @@ function createWindow(): BrowserWindow {
     },
   });
   const origin = baseUrl(PORT);
-  // Never navigate away from, or open windows onto, anything but our own backend.
-  w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  // Never navigate away inside the app window; allow external browser open only for public share links.
+  w.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith("https://") || url.startsWith("http://127.0.0.1:")) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
   w.webContents.on("will-navigate", (event, url) => {
     if (new URL(url).origin !== origin) event.preventDefault();
   });

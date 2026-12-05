@@ -22,6 +22,10 @@ trigger:
 storage:
   sessions_dir: storage/sessions
   disk_warn_gb: 5
+reel:
+  both_cameras: false
+  crossfade_seconds: 0.3
+  target_reel_seconds: 30.0
 cameras:
 - id: camera_1
   name: Arena Front

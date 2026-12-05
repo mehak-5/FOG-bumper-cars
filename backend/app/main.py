@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from backend.app.context import AppContext
 from backend.app.core.events import EventBus, Events
 from backend.app.core.logger import BusLogHandler, setup_file_logging
 from backend.app.processing.service import ProcessingService
+from backend.app.public import create_public_app
 from backend.app.recorder.camera import SpawnFn
 from backend.app.recorder.preview import PreviewManager
 from backend.app.recorder.recorder_manager import RecorderManager
@@ -202,7 +204,10 @@ def create_app(
                 loop: asyncio.AbstractEventLoop, context: dict[str, Any]
             ) -> None:
                 exc = context.get("exception")
-                if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+                if (
+                    isinstance(exc, ConnectionResetError)
+                    and getattr(exc, "winerror", None) == 10054
+                ):
                     return
                 if orig_handler:
                     orig_handler(loop, context)
@@ -265,24 +270,74 @@ def create_app(
     return app
 
 
+async def _serve_dual(operator_server: Any, public_server: Any) -> None:
+    """Serve operator and public share servers concurrently with coordinated shutdown."""
+    orig_exit = operator_server.handle_exit
+
+    def coordinated_exit(sig: int, frame: Any) -> None:
+        orig_exit(sig, frame)
+        public_server.should_exit = operator_server.should_exit
+        public_server.force_exit = operator_server.force_exit
+
+    operator_server.handle_exit = coordinated_exit
+    public_server.capture_signals = nullcontext
+
+    op_task = asyncio.create_task(operator_server.serve())
+    pub_task = asyncio.create_task(public_server.serve())
+    try:
+        done, pending = await asyncio.wait({op_task, pub_task}, return_when=asyncio.FIRST_COMPLETED)
+        operator_server.should_exit = True
+        public_server.should_exit = True
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            task.result()
+    finally:
+        operator_server.should_exit = True
+        public_server.should_exit = True
+
+
 def run() -> None:
-    """Entry point: serve the operator app on 127.0.0.1 only."""
+    """Entry point: serve private operator app and isolated public share app."""
     import multiprocessing
 
     multiprocessing.freeze_support()
 
     import uvicorn
 
-    # lambda `server` ko call hone ke time dekhta hai, isliye neeche define hone par bhi chalega
+    servers: list[uvicorn.Server] = []
+
+    def request_exit() -> None:
+        for srv in servers:
+            srv.should_exit = True
+
     app = create_app(
         keyboard=True,
         file_logging=True,
-        on_quit=lambda: setattr(server, "should_exit", True),
+        start_tunnel=bool(shutil.which("cloudflared")),
+        on_quit=request_exit,
     )
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=app.state.ctx.cfg.server.port, log_level="info")
+    ctx = app.state.ctx
+    public_app = create_public_app(ctx.cfg, ctx.share)
+
+    operator_server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=ctx.cfg.server.port, log_level="info")
     )
-    server.run()
+    public_server = uvicorn.Server(
+        uvicorn.Config(
+            public_app,
+            host="127.0.0.1",
+            port=ctx.cfg.server.public_port,
+            log_level="warning",
+        )
+    )
+    servers.extend((operator_server, public_server))
+    log.info(
+        "Starting servers: operator=http://127.0.0.1:%d public=http://127.0.0.1:%d",
+        ctx.cfg.server.port,
+        ctx.cfg.server.public_port,
+    )
+    asyncio.run(_serve_dual(operator_server, public_server))
 
 
 if __name__ == "__main__":

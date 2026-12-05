@@ -290,3 +290,105 @@ def test_full_segmentation_and_ranking_flow(tmp_path: Path) -> None:
     # Chronological sort
     starts = [m["start_sec"] for m in updated["selected_moments"]]
     assert starts == sorted(starts)
+
+
+def test_only_bumper_cars_ignores_other_classes_and_blind_cameras(tmp_path: Path) -> None:
+    session_dir = tmp_path / "strict_session"
+    session_dir.mkdir(parents=True)
+
+    # cam_1 detects bumper cars (car_0) only in [3.0..6.0]s; cam_2 only detects 'person'
+    rows = []
+    for t in [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0]:
+        rows.append(
+            {
+                "ride_time_sec": t,
+                "camera_id": "cam_1",
+                "track_id": 1,
+                "class_name": "car_0",
+                "center_x": 150.0,
+                "center_y": 150.0,
+                "x1": 120.0,
+                "y1": 120.0,
+                "x2": 180.0,
+                "y2": 180.0,
+                "confidence": 0.9,
+            }
+        )
+    for t in [1.0, 2.0, 10.0, 11.0, 12.0]:
+        rows.append(
+            {
+                "ride_time_sec": t,
+                "camera_id": "cam_2",
+                "track_id": 9,
+                "class_name": "person",
+                "center_x": 50.0,
+                "center_y": 50.0,
+                "x1": 40.0,
+                "y1": 20.0,
+                "x2": 60.0,
+                "y2": 80.0,
+                "confidence": 0.95,
+            }
+        )
+    pd.DataFrame(rows).to_parquet(session_dir / "detections.parquet")
+
+    meta = {
+        "session_id": "strict_session",
+        "duration_seconds": 30.0,
+        "cameras": [{"id": "cam_1"}, {"id": "cam_2"}],
+        "reel": {"only_bumper_cars": True},
+    }
+    moments_path = segment_session(session_dir, meta)
+    doc = json.loads(moments_path.read_text(encoding="utf-8"))
+    assert doc["bumper_car_detected"] is True
+    assert doc["cameras_with_bumper_cars"] == ["cam_1"]
+    assert doc["candidate_count"] >= 1
+    for cand in doc["candidates"]:
+        assert cand["best_camera_id"] == "cam_1"
+        assert cand["active_cameras"] == ["cam_1"]
+        assert cand["start_sec"] >= 3.0
+        assert cand["end_sec"] <= 6.0
+
+    rank_and_select_moments(session_dir, meta)
+    ranked = json.loads(moments_path.read_text(encoding="utf-8"))
+    assert ranked["selected_count"] >= 1
+    assert all(m["best_camera_id"] == "cam_1" for m in ranked["selected_moments"])
+
+
+def test_only_bumper_cars_zero_matches_produces_no_fallback(tmp_path: Path) -> None:
+    session_dir = tmp_path / "wrong_objects_session"
+    session_dir.mkdir(parents=True)
+
+    pd.DataFrame(
+        [
+            {
+                "ride_time_sec": t,
+                "camera_id": "cam_1",
+                "track_id": 1,
+                "class_name": "person",
+                "center_x": 100.0,
+                "center_y": 100.0,
+                "x1": 80.0,
+                "y1": 80.0,
+                "x2": 120.0,
+                "y2": 120.0,
+                "confidence": 0.9,
+            }
+            for t in [1.0, 2.0, 3.0, 4.0]
+        ]
+    ).to_parquet(session_dir / "detections.parquet")
+
+    meta = {
+        "session_id": "wrong_objects_session",
+        "duration_seconds": 20.0,
+        "cameras": [{"id": "cam_1"}],
+        "reel": {"only_bumper_cars": True},
+    }
+    moments_path = segment_session(session_dir, meta)
+    rank_and_select_moments(session_dir, meta)
+    doc = json.loads(moments_path.read_text(encoding="utf-8"))
+    assert doc["bumper_car_detected"] is False
+    assert doc["cameras_with_bumper_cars"] == []
+    assert doc["candidate_count"] == 0
+    assert doc["selected_count"] == 0
+    assert doc["selected_moments"] == []
