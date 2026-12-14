@@ -49,6 +49,15 @@ export function resolveBackendCommand(opts: {
     };
   }
 
+  const winVenv = path.join(opts.repoRoot, ".venv", "Scripts", "python.exe");
+  const posixVenv = path.join(opts.repoRoot, ".venv", "bin", "python");
+  if (fs.existsSync(winVenv)) {
+    return { command: winVenv, args: ["-m", "backend.app.main"], cwd: opts.repoRoot };
+  }
+  if (fs.existsSync(posixVenv)) {
+    return { command: posixVenv, args: ["-m", "backend.app.main"], cwd: opts.repoRoot };
+  }
+
   // If repo has pyproject.toml and uv is installed, use uv run python
   const hasPyproject = fs.existsSync(path.join(opts.repoRoot, "pyproject.toml"));
   const uvBin = hasPyproject ? findUvExecutable() : null;
@@ -60,17 +69,8 @@ export function resolveBackendCommand(opts: {
     };
   }
 
-  const winVenv = path.join(opts.repoRoot, ".venv", "Scripts", "python.exe");
-  const posixVenv = path.join(opts.repoRoot, ".venv", "bin", "python");
-  if (fs.existsSync(winVenv)) {
-    command = winVenv;
-  } else if (fs.existsSync(posixVenv)) {
-    command = posixVenv;
-  } else {
-    command = "python";
-  }
   return {
-    command,
+    command: "python",
     args: ["-m", "backend.app.main"],
     cwd: opts.repoRoot,
   };

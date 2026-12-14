@@ -15,13 +15,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import cv2
+import numpy as np
 import pandas as pd
+
+from backend.app.processing.geometry import SpatialMapper
+from backend.app.processing.settings import ProcessingSettings, load_settings
 
 log = logging.getLogger("processing.extraction")
 
-DEFAULT_CONF = 0.35
 DEFAULT_FRAME_STRIDE = 3
-DEFAULT_TRACKER = "bytetrack.yaml"
+DEFAULT_TRACKER = Path(__file__).resolve().parent.parent.parent / "config" / "bytetrack_bumper.yaml"
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent.parent / "models" / "best.pt"
 DEFAULT_BUMPER_CAR_CLASSES = (
     "car_0",
@@ -31,6 +34,8 @@ DEFAULT_BUMPER_CAR_CLASSES = (
     "bumpercar",
     "car",
 )
+GROUND_OFFSET_RATIO = 0.05  # floor contact sits slightly above the bottom edge of the box
+WEIGHT_SUFFIXES = (".pt", ".onnx", ".engine")
 
 
 def normalize_class_name(name: Any) -> str:
@@ -67,6 +72,9 @@ DETECTIONS_COLUMNS = [
     "center_y",
     "width",
     "height",
+    "world_x_ft",
+    "world_y_ft",
+    "in_floor",
 ]
 
 
@@ -116,71 +124,71 @@ def _ensure_yolo_config_dir() -> None:
 
 
 class YOLODetector:
-    """Ultralytics YOLO wrapper with ByteTrack tracking."""
+    """Ultralytics YOLO wrapper with ByteTrack tracking (.pt, .onnx or .engine weights)."""
 
     def __init__(
         self,
-        model_path: str | Path = "backend/models/best.pt",
-        conf: float = DEFAULT_CONF,
-        tracker: str = DEFAULT_TRACKER,
+        model_path: str | Path,
+        tracker_config: str | Path = DEFAULT_TRACKER,
+        conf: float = 0.15,
+        iou: float = 0.75,
+        imgsz: int = 640,
         allowed_classes: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> None:
-        p = Path(model_path)
-        if not p.is_file() and p == Path("backend/models/best.pt") and DEFAULT_MODEL_PATH.is_file():
-            p = DEFAULT_MODEL_PATH
+        p, tracker = Path(model_path), Path(tracker_config)
+        if p.suffix.lower() not in WEIGHT_SUFFIXES:
+            raise ValueError(f"Unsupported model file {p.name}: use one of {WEIGHT_SUFFIXES}")
         if not p.is_file():
-            raise FileNotFoundError(
-                f"Model weights not found at {p}. Place weights in backend/models/"
-            )
+            raise FileNotFoundError(f"Model weights not found at {p}")
+        if not tracker.is_file():
+            raise FileNotFoundError(f"Tracker config not found at {tracker}")
         _ensure_yolo_config_dir()
         from ultralytics import YOLO
 
-        self.conf = conf
-        self.tracker = tracker
+        self.conf, self.iou, self.imgsz = conf, iou, imgsz
+        self.tracker = str(tracker)
         self.allowed_classes = allowed_classes
-        self.model = YOLO(str(p))
+        self.model = YOLO(str(p), task="detect")
 
     def track_frame(self, frame: Any) -> list[DetectionBox]:
         results = self.model.track(
             source=frame,
             tracker=self.tracker,
             conf=self.conf,
+            iou=self.iou,
+            imgsz=self.imgsz,
             persist=True,
             verbose=False,
         )
-        boxes_out: list[DetectionBox] = []
         if not results:
-            return boxes_out
-
+            return []
         res = results[0]
-        if res.boxes is None or len(res.boxes) == 0:
-            return boxes_out
+        # No id means ByteTrack did not confirm a track: drop the box. A shared id would make
+        # segmentation treat unrelated cars as one track.
+        if res.boxes is None or len(res.boxes) == 0 or res.boxes.id is None:
+            return []
 
         names = res.names or {}
+        boxes_out: list[DetectionBox] = []
         for box in res.boxes:
-            conf = float(box.conf[0]) if box.conf is not None else 0.0
-            if conf < self.conf:
+            if box.id is None:
                 continue
-
-            track_id = int(box.id[0]) if box.id is not None else -1
             class_id = int(box.cls[0]) if box.cls is not None else 0
             class_name = str(names.get(class_id, class_id))
-            if self.allowed_classes is not None and not is_bumper_car_class(
-                class_name, self.allowed_classes
-            ):
+            allowed_classes = getattr(self, "allowed_classes", None)
+            if allowed_classes is not None and not is_bumper_car_class(class_name, allowed_classes):
                 continue
-            xyxy = [float(v) for v in box.xyxy[0]]
-
+            x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
             boxes_out.append(
                 DetectionBox(
-                    track_id=track_id,
+                    track_id=int(box.id[0]),
                     class_id=class_id,
-                    class_name=class_name,
-                    confidence=conf,
-                    x1=xyxy[0],
-                    y1=xyxy[1],
-                    x2=xyxy[2],
-                    y2=xyxy[3],
+                    class_name=str(names.get(class_id, class_id)),
+                    confidence=float(box.conf[0]) if box.conf is not None else 0.0,
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
                 )
             )
         return boxes_out
@@ -190,6 +198,22 @@ class YOLODetector:
         if hasattr(self.model, "predictor") and self.model.predictor is not None:
             if hasattr(self.model.predictor, "trackers"):
                 self.model.predictor.trackers = []
+
+
+def build_default_detector(
+    settings: ProcessingSettings,
+    allowed_classes: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> Detector:
+    """Detector from venue.yaml. Missing weights raise, so the job fails, not an empty reel."""
+    det = settings.detection
+    return YOLODetector(
+        settings.resolve(det.model_path),
+        settings.resolve(det.tracker_config),
+        conf=det.conf,
+        iou=det.iou,
+        imgsz=det.imgsz,
+        allowed_classes=allowed_classes,
+    )
 
 
 def make_empty_detections_df() -> pd.DataFrame:
@@ -212,8 +236,30 @@ def make_empty_detections_df() -> pd.DataFrame:
             "center_y": pd.Series(dtype="float64"),
             "width": pd.Series(dtype="float64"),
             "height": pd.Series(dtype="float64"),
+            "world_x_ft": pd.Series(dtype="float64"),
+            "world_y_ft": pd.Series(dtype="float64"),
+            "in_floor": pd.Series(dtype="bool"),
         }
     )
+
+
+def _floor_fields(
+    b: DetectionBox, frame: Any, mapper: SpatialMapper | None
+) -> tuple[float, float, bool]:
+    """(world_x_ft, world_y_ft, in_floor) for one box; NaN/True when there is no calibration."""
+    if mapper is None:
+        return float("nan"), float("nan"), True
+    u = (b.x1 + b.x2) / 2.0
+    v = b.y2 - (b.y2 - b.y1) * GROUND_OFFSET_RATIO
+    if mapper.calib_resolution is not None:
+        # The calibration was made at its own resolution; scale pixels from this video to it.
+        cw, ch = mapper.calib_resolution
+        h, w = frame.shape[:2]
+        u, v = u * cw / w, v * ch / h
+    x_ft, y_ft = mapper.pixel_to_floor((u, v))
+    if not (np.isfinite(x_ft) and np.isfinite(y_ft)):
+        return float("nan"), float("nan"), False
+    return round(x_ft, 3), round(y_ft, 3), mapper.is_playable((x_ft, y_ft), is_floor=True)
 
 
 def extract_camera_video(
@@ -222,8 +268,14 @@ def extract_camera_video(
     offset_sec: float,
     detector: Detector,
     frame_stride: int = DEFAULT_FRAME_STRIDE,
+    mapper: SpatialMapper | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample frames from a video, run detector, and align to ride timeline."""
+    """Sample frames from a video, run detector, and align to ride timeline.
+
+    With a calibrated `mapper`, each box's floor-contact point is projected to feet. Without one,
+    world_x_ft/world_y_ft are NaN and in_floor is True (no floor filter can be applied).
+    """
+    use_floor = mapper is not None and mapper.is_calibrated
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         log.warning("Could not open video file: %s", video_path)
@@ -248,6 +300,7 @@ def extract_camera_video(
                 ride_time_sec = round(video_time_sec + offset_sec, 3)
                 boxes = detector.track_frame(frame)
                 for b in boxes:
+                    wx, wy, in_floor = _floor_fields(b, frame, mapper if use_floor else None)
                     cx = round((b.x1 + b.x2) / 2.0, 2)
                     cy = round((b.y1 + b.y2) / 2.0, 2)
                     w = round(b.x2 - b.x1, 2)
@@ -270,6 +323,9 @@ def extract_camera_video(
                             "center_y": cy,
                             "width": w,
                             "height": h,
+                            "world_x_ft": wx,
+                            "world_y_ft": wy,
+                            "in_floor": in_floor,
                         }
                     )
             frame_idx += 1
@@ -284,9 +340,11 @@ def extract_session_detections(
     meta: dict[str, Any],
     detector: Detector | None = None,
     frame_stride: int = DEFAULT_FRAME_STRIDE,
+    settings: ProcessingSettings | None = None,
 ) -> Path:
     """Extract detections for all cameras in session and save detections.parquet."""
     out_parquet = session_dir / "detections.parquet"
+    settings = settings or load_settings()
     cameras = meta.get("cameras", [])
     valid_cams: list[tuple[str, Path, float]] = []
     for cam in cameras:
@@ -302,25 +360,16 @@ def extract_session_detections(
 
     all_records: list[dict[str, Any]] = []
     if valid_cams:
-        reel_opts = meta.get("reel") or {}
-        only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
-        target_classes = reel_opts.get("target_classes")
-        if detector is None:
-            model_path = (
-                DEFAULT_MODEL_PATH
-                if DEFAULT_MODEL_PATH.is_file()
-                else Path("backend/models/best.pt")
+        if detector is None:  # built lazily: a session with no videos needs no model
+            reel_opts = meta.get("reel") or {}
+            only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
+            target_classes = reel_opts.get("target_classes")
+            allowed = (
+                target_classes
+                if target_classes is not None
+                else (DEFAULT_BUMPER_CAR_CLASSES if only_bumper_cars else None)
             )
-            if model_path.is_file():
-                allowed = (
-                    target_classes
-                    if target_classes is not None
-                    else (DEFAULT_BUMPER_CAR_CLASSES if only_bumper_cars else None)
-                )
-                detector = YOLODetector(model_path, allowed_classes=allowed)
-            else:
-                log.warning("YOLO weights not found at %s - using fallback detector", model_path)
-                detector = DummyDetector()
+            detector = build_default_detector(settings, allowed_classes=allowed)
 
         for cam_id, video_path, offset in valid_cams:
             recs = extract_camera_video(
@@ -329,6 +378,7 @@ def extract_session_detections(
                 offset_sec=offset,
                 detector=detector,
                 frame_stride=frame_stride,
+                mapper=settings.mapper_for(cam_id),
             )
             all_records.extend(recs)
 

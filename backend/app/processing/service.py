@@ -33,11 +33,13 @@ class ProcessingService:
         *,
         spawn_fn: SpawnFn | None = None,
         auto_scan: bool = True,
+        config_path: Path | None = None,
     ) -> None:
         self.sessions_dir = sessions_dir
         self.bus = bus
         self._spawn_fn = spawn_fn
         self._auto_scan = auto_scan
+        self._config_path = config_path
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._queued_ids: set[str] = set()
         self._current_id: str | None = None
@@ -165,7 +167,7 @@ class ProcessingService:
         else:
             proc = mp_ctx.Process(
                 target=run_job,
-                args=(str(self.sessions_dir), session_id, comm_q),
+                args=(str(self.sessions_dir), session_id, comm_q, self._config_path),
                 daemon=True,
             )
             proc.start()

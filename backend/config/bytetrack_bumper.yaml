@@ -1,0 +1,13 @@
+# ==============================================================================
+# Bumper Car Moments - Custom ByteTrack Configuration
+# Optimized for sudden collisions, multi-car clustering, and temporary occlusions
+# ==============================================================================
+
+tracker_type: bytetrack
+track_high_thresh: 0.45   # First-stage matching threshold for high-confidence detections
+track_low_thresh: 0.10    # Second-stage recovery threshold for partially occluded cars
+new_track_thresh: 0.55    # Stricter threshold to initiate new track IDs (prevents fragmentation)
+track_buffer: 120          # Frames to keep lost tracks alive (~1.0s to 2.0s buffer)
+match_thresh: 0.70        # IoU association similarity threshold for Hungarian matching
+fuse_score: True          # Fuse detection score with IoU cost matrix
+

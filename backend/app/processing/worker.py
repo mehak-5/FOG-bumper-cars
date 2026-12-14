@@ -13,6 +13,7 @@ from typing import Any
 
 from backend.app.core.atomic import atomic_write_json
 from backend.app.processing.pipeline import STAGE_PERCENT, STAGES, execute_stage
+from backend.app.processing.settings import configure
 from backend.app.services.session_store import read_session, session_dir
 
 log = logging.getLogger("processing.worker")
@@ -27,12 +28,19 @@ def _put_message(comm_queue: Any, msg: dict[str, Any]) -> None:
         log.exception("Failed to put message on communication queue")
 
 
-def run_job(sessions_dir: str | Path, session_id: str, comm_queue: Any = None) -> None:
+def run_job(
+    sessions_dir: str | Path,
+    session_id: str,
+    comm_queue: Any = None,
+    config_path: str | Path | None = None,
+) -> None:
     """Entry point for the separate processing worker process.
 
     Must be pure sync and safe to run in a spawned process on Windows.
     """
     sessions_path = Path(sessions_dir)
+    if config_path:
+        configure(config_path)
     try:
         sdir = session_dir(sessions_path, session_id)
     except Exception as err:
