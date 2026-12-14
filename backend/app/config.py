@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -42,6 +43,15 @@ Source = WebcamSource | StreamSource | FileSource
 _FILE_EXT = re.compile(r"\.(mp4|mkv|avi|mov|ts)$", re.I)
 _URL = re.compile(r"^[a-z]+://", re.I)
 _CAMERA_ID = re.compile(r"^[\w-]+$")
+
+
+def resolve_app_root() -> Path:
+    """Folder that holds config/, backend/models/ and storage/ (the exe folder when frozen)."""
+    if "BUMPER_APP_ROOT" in os.environ:
+        return Path(os.environ["BUMPER_APP_ROOT"]).resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
 
 
 def normalize_source(raw: object, app_root: Path) -> Source:
@@ -101,6 +111,68 @@ class ServerConfig(BaseModel):
         return self
 
 
+class VenueProfile(BaseModel):
+    """Physical constants of one arena type."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    car_radius_ft: PositiveFloat
+    ground_offset_ft: Annotated[float, Field(ge=0)] = 0.0
+    contact_slack_ft: Annotated[float, Field(ge=0)] = 0.50
+
+
+def _default_profiles() -> dict[str, VenueProfile]:
+    return {
+        "ring_car": VenueProfile(car_radius_ft=2.75, ground_offset_ft=0.15, contact_slack_ft=0.50),
+        "body_car": VenueProfile(car_radius_ft=3.25, ground_offset_ft=0.45, contact_slack_ft=0.50),
+    }
+
+
+class GeometryConfig(BaseModel):
+    """Floor geometry: venue profiles and which calibration file belongs to which camera."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    default_profile: str = "ring_car"
+    profiles: dict[str, VenueProfile] = Field(default_factory=_default_profiles)
+    calibration: dict[str, str] = Field(default_factory=dict)  # camera id -> calibration json
+
+    @model_validator(mode="after")
+    def _default_exists(self) -> GeometryConfig:
+        if self.default_profile not in self.profiles:
+            raise ValueError(
+                f"geometry.default_profile '{self.default_profile}' is not in profiles"
+            )
+        return self
+
+
+class DetectionConfig(BaseModel):
+    """YOLO inference and ByteTrack settings. Paths are relative to the app root."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_path: str = "backend/models/best.pt"  # .pt, .onnx or .engine
+    tracker_config: str = "backend/config/bytetrack_bumper.yaml"
+    conf: Annotated[float, Field(gt=0, le=1)] = 0.15
+    iou: Annotated[float, Field(gt=0, le=1)] = 0.75
+    imgsz: PositiveInt = 640
+
+
+class KinematicsConfig(BaseModel):
+    """Savitzky-Golay smoothing and the 3-condition crash criteria."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    savgol_window: PositiveInt = 9
+    savgol_polyorder: PositiveInt = 2
+    min_contact_frames: PositiveInt = 2
+    min_closing_speed_ft_s: PositiveFloat = 1.5
+    min_speed_change_ratio: PositiveFloat = 0.40
+    min_direction_change_deg: PositiveFloat = 30.0
+    response_window_sec: PositiveFloat = 0.50
+    refractory_period_sec: PositiveFloat = 2.0
+
+
 class VenueInfo(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -142,6 +214,9 @@ class VenueFile(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     cameras: list[RawCamera] = Field(default_factory=list)
+    geometry: GeometryConfig = Field(default_factory=GeometryConfig)
+    detection: DetectionConfig = Field(default_factory=DetectionConfig)
+    kinematics: KinematicsConfig = Field(default_factory=KinematicsConfig)
 
 
 class CameraConfig(BaseModel):
@@ -159,6 +234,9 @@ class AppConfig(BaseModel):
     sessions_dir: Path
     cameras: list[CameraConfig]
     disk_warn_gb: float
+    geometry: GeometryConfig = Field(default_factory=GeometryConfig)
+    detection: DetectionConfig = Field(default_factory=DetectionConfig)
+    kinematics: KinematicsConfig = Field(default_factory=KinematicsConfig)
 
 
 class ConfigError(ValueError):
@@ -226,6 +304,9 @@ def load_config(path: str | Path, app_root: str | Path, data_root: str | Path) -
         sessions_dir=sessions if sessions.is_absolute() else data_root / sessions,
         cameras=cameras,
         disk_warn_gb=doc.storage.disk_warn_gb,
+        geometry=doc.geometry,
+        detection=doc.detection,
+        kinematics=doc.kinematics,
     )
 
 

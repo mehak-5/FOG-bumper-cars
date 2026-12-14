@@ -29,3 +29,32 @@ cameras:
 - id: camera_2
   name: Arena Rear
   source: 1
+geometry:
+  default_profile: ring_car
+  profiles:
+    ring_car:
+      car_radius_ft: 2.75
+      ground_offset_ft: 0.15
+      contact_slack_ft: 0.5
+    body_car:
+      car_radius_ft: 3.25
+      ground_offset_ft: 0.45
+      contact_slack_ft: 0.5
+  calibration:
+    camera_1: config/calibration/bc1.json
+    camera_2: config/calibration/bc2.json
+detection:
+  model_path: backend/models/best.pt
+  tracker_config: backend/config/bytetrack_bumper.yaml
+  conf: 0.15
+  iou: 0.75
+  imgsz: 640
+kinematics:
+  savgol_window: 9
+  savgol_polyorder: 2
+  min_contact_frames: 2
+  min_closing_speed_ft_s: 1.5
+  min_speed_change_ratio: 0.4
+  min_direction_change_deg: 30.0
+  response_window_sec: 0.5
+  refractory_period_sec: 2.0
