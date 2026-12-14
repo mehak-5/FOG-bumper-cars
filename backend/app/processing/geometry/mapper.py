@@ -257,19 +257,74 @@ class SpatialMapper:
             )
         return results
 
-    def calibrate_from_points(self, pixel_points: list[Pt], world_points: list[Pt]) -> np.ndarray:
-        """Fit the homography from >= 4 matched pixel/feet pairs."""
+    def calibrate_from_points(
+        self,
+        pixel_points: list[Pt],
+        world_points: list[Pt],
+        *,
+        ransac_threshold_px: float = 3.0,
+        refine_inliers: bool = True,
+        camera_matrix: np.ndarray | None = None,
+        dist_coeffs: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Fit pixel -> floor homography via normalized pixel-space RANSAC (>= 4 pairs)."""
         if len(pixel_points) < 4 or len(world_points) < 4:
             raise ValueError("Homography calibration requires at least 4 point correspondences.")
-        h, mask = cv2.findHomography(
-            np.array(pixel_points, dtype=np.float32),
-            np.array(world_points, dtype=np.float32),
-            cv2.RANSAC,
-            ransacReprojThreshold=3.0,
+        if len(pixel_points) != len(world_points):
+            raise ValueError("pixel_points and world_points must have the same length.")
+
+        px = np.asarray(pixel_points, dtype=np.float64)
+        world = np.asarray(world_points, dtype=np.float64)
+
+        cam_k: np.ndarray | None = None
+        dist: np.ndarray | None = None
+        if camera_matrix is not None and dist_coeffs is not None:
+            cam_k = np.asarray(camera_matrix, dtype=np.float64)
+            dist = np.asarray(dist_coeffs, dtype=np.float64)
+            px = cv2.undistortPoints(px.reshape(-1, 1, 2), cam_k, dist, P=cam_k).reshape(-1, 2)
+
+        # Normalize world coords to zero-mean, unit-RMS so findHomography is well-conditioned.
+        mu = world.mean(axis=0)
+        rms = float(np.sqrt(((world - mu) ** 2).sum(axis=1).mean())) + 1e-12
+        scale = float(np.sqrt(2.0) / rms)
+        t_world = np.array(
+            [[scale, 0.0, -scale * mu[0]], [0.0, scale, -scale * mu[1]], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
         )
-        if h is None:
+        world_h = np.hstack([world, np.ones((world.shape[0], 1), dtype=np.float64)])
+        world_n = (t_world @ world_h.T).T[:, :2]
+
+        # Run RANSAC in world -> pixel direction so the threshold is enforced in pixels.
+        h_inv_n, mask = cv2.findHomography(world_n, px, cv2.RANSAC, ransac_threshold_px)
+        if h_inv_n is None or mask is None:
             raise RuntimeError("Homography estimation failed with RANSAC.")
+
+        inlier_idx = np.where(mask.ravel() == 1)[0]
+        if refine_inliers and len(inlier_idx) >= 4:
+            h_inv_ref, _ = cv2.findHomography(world_n[inlier_idx], px[inlier_idx], 0)
+            if h_inv_ref is not None:
+                h_inv_n = h_inv_ref
+
+        try:
+            h_n = np.linalg.inv(h_inv_n)
+        except np.linalg.LinAlgError as exc:
+            raise RuntimeError("Homography matrix is singular.") from exc
+
+        h = np.linalg.inv(t_world) @ h_n
+        if abs(h[2, 2]) > 1e-12:
+            h /= h[2, 2]
+
         self.set_homography_matrix(h)
+        if cam_k is not None and dist is not None:
+            self.camera_k = cam_k
+            self.dist_coeffs = dist
+            self.has_intrinsics = bool(np.any(cam_k != 0))
+            self.apply_undistortion = bool(self.has_intrinsics and np.any(dist != 0))
+        else:
+            self.camera_k = None
+            self.dist_coeffs = None
+            self.has_intrinsics = False
+            self.apply_undistortion = False
         self.is_calibrated = True
-        log.info("Homography calibrated: %d/%d inliers", int(np.sum(mask)), len(pixel_points))
+        log.info("Homography calibrated: %d/%d inliers", len(inlier_idx), len(pixel_points))
         return self.H
