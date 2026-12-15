@@ -19,13 +19,12 @@ from typing import Any
 
 from backend.app.config import (
     CameraConfig,
-    FileSource,
     RecordingConfig,
     Source,
     StreamSource,
     WebcamSource,
 )
-from backend.app.recorder.devices import list_webcams
+from backend.app.recorder.devices import build_ffmpeg_input_args, list_webcams
 from backend.app.recorder.preview import extract_frames
 
 log = logging.getLogger("camera")
@@ -75,33 +74,16 @@ async def default_spawn(ffmpeg_path: str, args: list[str]) -> asyncio.subprocess
 
 
 async def input_args(cam: CameraConfig, rec: RecordingConfig, platform: str) -> list[str]:
-    extra = list(cam.input_args or [])
-    src = cam.source
-    # Live sources: stamp frames with the wall clock so cameras stay aligned on one timeline.
-    live = ["-use_wallclock_as_timestamps", "1"]
-    if isinstance(src, WebcamSource):
-        if platform == "win32":
-            name = src.name
-            if name is None:
-                names = await list_webcams(rec.ffmpeg_path)
-                idx = src.index or 0
-                name = names[idx] if idx < len(names) else None
-            if not name:
-                raise RuntimeError(
-                    f"Webcam #{src.index} not found (run: python tools/list_cameras.py)"
-                )
-            return [*extra, "-rtbufsize", "256M", *live, "-f", "dshow", "-i", f"video={name}"]
-        return [*extra, *live, "-f", "v4l2", "-i", src.name or f"/dev/video{src.index}"]
-    if isinstance(src, StreamSource):
-        rtsp = src.url.lower().startswith("rtsp")
-        opts = (
-            ["-rtsp_transport", "tcp", "-timeout", str(int(rec.open_timeout_seconds * 1e6))]
-            if rtsp
-            else []
-        )
-        return [*extra, *opts, *live, "-i", src.url]
-    assert isinstance(src, FileSource)
-    return [*extra, "-re", "-stream_loop", "-1", "-i", src.path]  # dev file: real-time, looping
+    idx = cam.source.index if isinstance(cam.source, WebcamSource) else None
+    return await build_ffmpeg_input_args(
+        cam,
+        rec,
+        platform,
+        live_timestamps=True,
+        rtbufsize="256M",
+        missing_webcam_msg=f"Webcam #{idx} not found (run: python tools/list_cameras.py)",
+        list_webcams_fn=list_webcams,
+    )
 
 
 # Bumper car mein jhatke lagte hain, light ja sakti hai, PC band ho sakta hai.

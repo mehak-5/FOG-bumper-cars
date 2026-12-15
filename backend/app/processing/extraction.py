@@ -55,6 +55,24 @@ def is_bumper_car_class(
     return normalize_class_name(name) in normalized_allowed
 
 
+def load_detections_df(
+    parquet_path: Path,
+    *,
+    only_bumper_cars: bool = False,
+    target_classes: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> pd.DataFrame:
+    """Load detections.parquet safely and optionally filter to bumper-car classes."""
+    if not parquet_path.is_file():
+        return pd.DataFrame()
+    try:
+        df = pd.read_parquet(parquet_path)
+    except Exception:
+        return pd.DataFrame()
+    if only_bumper_cars and not df.empty and "class_name" in df.columns:
+        df = df[df["class_name"].apply(lambda c: is_bumper_car_class(c, target_classes))].copy()
+    return df
+
+
 DETECTIONS_COLUMNS = [
     "camera_id",
     "frame_idx",

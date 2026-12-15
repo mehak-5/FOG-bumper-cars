@@ -20,12 +20,10 @@ from typing import Any
 
 from backend.app.config import (
     CameraConfig,
-    FileSource,
     RecordingConfig,
-    StreamSource,
     WebcamSource,
 )
-from backend.app.recorder.devices import list_webcams
+from backend.app.recorder.devices import build_ffmpeg_input_args, list_webcams
 
 log = logging.getLogger("preview")
 
@@ -59,29 +57,15 @@ def extract_frames(buf: bytearray) -> list[bytes]:
 
 
 async def preview_input_args(cam: CameraConfig, rec: RecordingConfig, platform: str) -> list[str]:
-    extra = list(cam.input_args or [])
-    src = cam.source
-    if isinstance(src, WebcamSource):
-        if platform == "win32":
-            name = src.name
-            if name is None:
-                names = await list_webcams(rec.ffmpeg_path)
-                idx = src.index or 0
-                name = names[idx] if idx < len(names) else None
-            if not name:
-                raise RuntimeError(f"Webcam #{src.index} not found for preview")
-            return [*extra, "-f", "dshow", "-i", f"video={name}"]
-        return [*extra, "-f", "v4l2", "-i", src.name or f"/dev/video{src.index}"]
-    if isinstance(src, StreamSource):
-        rtsp = src.url.lower().startswith("rtsp")
-        opts = (
-            ["-rtsp_transport", "tcp", "-timeout", str(int(rec.open_timeout_seconds * 1e6))]
-            if rtsp
-            else []
-        )
-        return [*extra, *opts, "-i", src.url]
-    assert isinstance(src, FileSource)
-    return [*extra, "-re", "-stream_loop", "-1", "-i", src.path]
+    idx = cam.source.index if isinstance(cam.source, WebcamSource) else None
+    return await build_ffmpeg_input_args(
+        cam,
+        rec,
+        platform,
+        live_timestamps=False,
+        missing_webcam_msg=f"Webcam #{idx} not found for preview",
+        list_webcams_fn=list_webcams,
+    )
 
 
 # ffmpeg k liye lightweight preview set krta h so that cpu p load na pade,

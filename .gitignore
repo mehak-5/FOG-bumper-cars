@@ -6,6 +6,9 @@ logs/*.log
 logs/*.json
 storage/sessions/*
 !storage/sessions/.gitkeep
+storage/public/*
+!storage/public/.gitkeep
+storage/share_index.json
 test/videos/*
 !test/videos/.gitkeep
 graphify-out/

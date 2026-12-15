@@ -14,16 +14,13 @@ Greedy heapq selection:
 
 from __future__ import annotations
 
-import heapq
 import json
 import logging
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
 from backend.app.core.atomic import atomic_write_json
-from backend.app.processing.extraction import is_bumper_car_class
+from backend.app.processing.extraction import load_detections_df
 
 log = logging.getLogger("processing.ranking")
 
@@ -174,11 +171,7 @@ def select_moments(
     for c in candidates:
         c["score"] = calculate_score(c)
 
-    heap: list[tuple[float, int, dict[str, Any]]] = []
-    for idx, c in enumerate(candidates):
-        heapq.heappush(heap, (-c["score"], idx, c))
-
-    ranked = [heapq.heappop(heap)[2] for _ in range(len(heap))]
+    ranked = sorted(candidates, key=lambda c: -c["score"])
     selected: list[dict[str, Any]] = []
     type_counts: dict[str, int] = {}
     soft_cap = max_per_event_type if max_per_event_type is not None else DEFAULT_MAX_PER_EVENT_TYPE
@@ -193,35 +186,19 @@ def select_moments(
             if effective_duration(selected, crossfade_seconds) >= target_seconds:
                 break
 
-    # Pass 2: if no explicit hard cap was requested and still short, relax per-type cap
-    if (
-        max_per_event_type is None
-        and effective_duration(selected, crossfade_seconds) < target_seconds
-    ):
+    # Pass 2 & 3: if no explicit hard cap was set and still short, relax cap then gap spacing
+    if max_per_event_type is None:
         selected_ids = {id(m) for m in selected}
-        for cand in ranked:
-            if id(cand) in selected_ids:
-                continue
-            if _try_add_candidate(
-                cand, selected, min_gap_seconds, target_seconds, crossfade_seconds
-            ):
-                selected_ids.add(id(cand))
-                if effective_duration(selected, crossfade_seconds) >= target_seconds:
-                    break
-
-    # Pass 3: if still short and no explicit hard cap, allow closer non-overlapping clips
-    if (
-        max_per_event_type is None
-        and effective_duration(selected, crossfade_seconds) < target_seconds
-    ):
-        selected_ids = {id(m) for m in selected}
-        for cand in ranked:
-            if id(cand) in selected_ids:
-                continue
-            if _try_add_candidate(cand, selected, 0.0, target_seconds, crossfade_seconds):
-                selected_ids.add(id(cand))
-                if effective_duration(selected, crossfade_seconds) >= target_seconds:
-                    break
+        for gap in (min_gap_seconds, 0.0):
+            if effective_duration(selected, crossfade_seconds) >= target_seconds:
+                break
+            for cand in ranked:
+                if id(cand) in selected_ids:
+                    continue
+                if _try_add_candidate(cand, selected, gap, target_seconds, crossfade_seconds):
+                    selected_ids.add(id(cand))
+                    if effective_duration(selected, crossfade_seconds) >= target_seconds:
+                        break
 
     total_eff = effective_duration(selected, crossfade_seconds)
     if total_eff < min_floor_seconds and allow_fallback:
@@ -237,13 +214,8 @@ def select_moments(
     selected.sort(key=lambda m: float(m["start_sec"]))
 
     cam_list = available_cameras or ["camera_1"]
-    last_cam = None
     for m in selected:
-        cam = m.get("best_camera_id") or cam_list[0]
-        if last_cam is not None and len(cam_list) > 1:
-            pass
-        last_cam = cam
-        m["best_camera_id"] = cam
+        m["best_camera_id"] = m.get("best_camera_id") or cam_list[0]
 
     return selected
 
@@ -265,15 +237,12 @@ def _supplement_from_detections(
     if effective_duration(selected, crossfade_seconds) >= target_seconds - 0.5:
         return selected
 
-    try:
-        df = pd.read_parquet(parquet_path)
-    except Exception:
-        return selected
+    df = load_detections_df(
+        parquet_path,
+        only_bumper_cars=only_bumper_cars,
+        target_classes=target_classes,
+    )
     if df.empty or "ride_time_sec" not in df.columns:
-        return selected
-    if only_bumper_cars and "class_name" in df.columns:
-        df = df[df["class_name"].apply(lambda c: is_bumper_car_class(c, target_classes))].copy()
-    if df.empty:
         return selected
 
     from backend.app.processing.segmentation import _pick_tight_span

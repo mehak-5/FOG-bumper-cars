@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from backend.app.core.atomic import atomic_write_json
-from backend.app.processing.extraction import is_bumper_car_class
+from backend.app.processing.extraction import load_detections_df
 
 log = logging.getLogger("processing.segmentation")
 
@@ -332,16 +332,11 @@ def segment_session(session_dir: Path, meta: dict[str, Any]) -> Path:
     only_bumper_cars = bool(reel_opts.get("only_bumper_cars", True))
     target_classes = reel_opts.get("target_classes")
 
-    if parquet_path.is_file():
-        try:
-            df = pd.read_parquet(parquet_path)
-        except Exception:
-            df = pd.DataFrame()
-    else:
-        df = pd.DataFrame()
-
-    if only_bumper_cars and not df.empty and "class_name" in df.columns:
-        df = df[df["class_name"].apply(lambda c: is_bumper_car_class(c, target_classes))].copy()
+    df = load_detections_df(
+        parquet_path,
+        only_bumper_cars=only_bumper_cars,
+        target_classes=target_classes,
+    )
 
     detected_cams = (
         sorted(df["camera_id"].dropna().astype(str).unique().tolist())
