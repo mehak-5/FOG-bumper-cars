@@ -5,6 +5,7 @@ a ride records (DirectShow devices cannot be opened by two readers at once) and 
 Port of src/backend/services/preview.ts.
 """
 
+# recording s phle dono cameras feed m short video dikhana to show that cameras are active
 from __future__ import annotations
 
 import asyncio
@@ -36,6 +37,9 @@ SpawnFn = Callable[[list[str], CameraConfig], Awaitable[Any]]
 FrameCb = Callable[[str, bytes], None]
 
 
+# helper function jo binary data m se jpeg alg krta h
+# photo shuru hota h SOI se and end hota h EOI p and ye function buffer m SOI and EOI dhundta h
+# fir us photo ko list m dalke return karta h
 def extract_frames(buf: bytearray) -> list[bytes]:
     """Pull complete JPEGs out of an MJPEG byte stream, leaving any partial frame in `buf`."""
     frames: list[bytes] = []
@@ -78,6 +82,11 @@ async def preview_input_args(cam: CameraConfig, rec: RecordingConfig, platform: 
         return [*extra, *opts, "-i", src.url]
     assert isinstance(src, FileSource)
     return [*extra, "-re", "-stream_loop", "-1", "-i", src.path]
+
+
+# ffmpeg k liye lightweight preview set krta h so that cpu p load na pade,
+# resol chhota krdeta h, fps km krdeta h..
+# and format mpeg m set krta h so that photos direct memory m mile
 
 
 async def preview_args(
@@ -150,6 +159,8 @@ class PreviewManager:
         self._stopped = False
 
     # ---------------- lifecycle ----------------
+    # preview system ko shuru karta h
+    # hr camera k liye _pipe object banata h
     def start(self) -> None:
         """Initialize pipes for all cameras. Call once at app startup (inside the event loop)."""
         for cam in self.cameras:
@@ -158,11 +169,14 @@ class PreviewManager:
             if self._auto_open:
                 self._launch(pipe)
 
+    # saare running ffmpeg preview process o kill krdeta h
     def stop(self) -> None:
         self._stopped = True
         for pipe in self._pipes.values():
             self._close(pipe)
 
+    # on demand specific camera preview ko open karta h
+    # prevent wastage of usb bandwidth
     def open_feed(self, camera_id: str) -> bool:
         """Open live preview pipe for a specific camera on demand."""
         pipe = self._pipes.get(camera_id)
@@ -173,6 +187,7 @@ class PreviewManager:
         self._launch(pipe)
         return True
 
+    # on demand specific camera preview ko open karta h
     def close_feed(self, camera_id: str) -> bool:
         """Close live preview pipe for a specific camera on demand."""
         pipe = self._pipes.get(camera_id)
@@ -198,9 +213,12 @@ class PreviewManager:
     def _fresh(self, pipe: _Pipe) -> bool:
         return pipe.last_frame_at is not None and self._clock() - pipe.last_frame_at < FRAME_FRESH_S
 
+    # it checks is camera healthy to start a ride
     def is_ready(self, camera_id: str) -> bool:
         """True if a fresh frame arrived within 2 s, or if recording.
-        If pipe is inactive (feed closed), returns True because the device is idle and free to record."""
+
+        If pipe is inactive (feed closed), returns True because the device is free to record.
+        """
         pipe = self._pipes.get(camera_id)
         if pipe is None:
             return False
@@ -226,6 +244,7 @@ class PreviewManager:
         return result
 
     # ---------------- recorder hand-off ----------------
+    # recorder k sath communication...jese hi ride start ho preview cameras free krde
     def set_recording(self, camera_id: str, recording: bool) -> None:
         """Called by RecorderManager so we never fight the recorder for the camera device."""
         pipe = self._pipes.get(camera_id)
@@ -235,7 +254,6 @@ class PreviewManager:
         if recording:
             log.info("[%s] recorder starting - closing preview pipe", camera_id)
             self._close(pipe)
-            pipe.active = False
         elif not self._stopped and pipe.active:
             log.info("[%s] recorder released - reopening preview pipe", camera_id)
             pipe.backoff = self._backoff_start
@@ -256,6 +274,7 @@ class PreviewManager:
                 pipe.proc.kill()
             pipe.proc = None
 
+    # guardian function.if koi gadbad hoti h to app crash na ho
     async def _supervise(self, pipe: _Pipe) -> None:
         """Run the pipe; if it dies, retry with exponential backoff until stopped/recording."""
         cid = pipe.cam.id

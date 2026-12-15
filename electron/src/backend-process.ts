@@ -178,7 +178,10 @@ export class BackendProcess extends EventEmitter {
   private killTree(child: ChildProcess): void {
     if (child.pid === undefined) return;
     if (process.platform === "win32") {
-      spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+      const res = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+      if (res.error || res.status !== 0) {
+        child.kill("SIGKILL");
+      }
     } else {
       child.kill("SIGKILL");
     }

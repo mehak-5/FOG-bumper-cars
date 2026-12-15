@@ -53,7 +53,7 @@ class Env:
             self.bus,
             spawn_fn=self.spawner,
             preview=preview,
-            camera_opts={"stop_timeout": 0.3, "poll_interval": 0.05},
+            camera_opts={"stop_timeout": 0.3, "poll_interval": 0.05, "release_cooldown": 0.05},
         )
 
     def topics(self):

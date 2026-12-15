@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import re
-
 import sys
+from typing import Any
 
 _DSHOW_VIDEO = re.compile(r'"([^"]+)" \((?:video|none)\)')
 
 
+# this function is a text parser jo ffnpeg m se cameras ke naam dhund kr list bnata h
 def parse_dshow(text: str) -> list[str]:
-    """Extract unique video device names (in order) from `ffmpeg -list_devices` output."""
     return list(dict.fromkeys(_DSHOW_VIDEO.findall(text)))
 
 
+# ye function btata h ki camera 0 konsa h or 1 konsa h
+# (app start hone k baad bcknd ko pta hona chiye ki konsa camera 0 h or konsa 1)
 async def list_webcams(ffmpeg_path: str) -> list[str]:
     kwargs: dict[str, Any] = {}
     if sys.platform == "win32":

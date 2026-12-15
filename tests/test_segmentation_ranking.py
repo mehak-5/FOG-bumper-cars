@@ -392,3 +392,178 @@ def test_only_bumper_cars_zero_matches_produces_no_fallback(tmp_path: Path) -> N
     assert doc["candidate_count"] == 0
     assert doc["selected_count"] == 0
     assert doc["selected_moments"] == []
+
+
+def test_single_event_type_fills_up_to_target_seconds() -> None:
+    cands = [
+        {
+            "id": f"m_{i}",
+            "start_sec": float(i * 7),
+            "end_sec": float(i * 7 + 3),
+            "duration_sec": 3.0,
+            "peak_sec": float(i * 7 + 1.5),
+            "event_score": 0.9 - i * 0.01,
+            "density_score": 0.8,
+            "motion_score": 0.7,
+            "camera_agreement": 0.5,
+            "confidence_score": 0.85,
+            "event_type": "collision_candidate",
+        }
+        for i in range(15)
+    ]
+    selected = select_moments(
+        cands,
+        total_duration=120.0,
+        target_seconds=30.0,
+        min_floor_seconds=0.0,
+        allow_fallback=False,
+    )
+    eff = effective_duration(selected, 0.3)
+    assert len(selected) >= 10
+    assert 29.0 <= eff <= 32.0
+
+
+def test_rank_and_select_supplements_short_candidates_from_detections(tmp_path: Path) -> None:
+    session_dir = tmp_path / "short_cands"
+    session_dir.mkdir(parents=True)
+
+    rows = []
+    for t_int in range(1, 60):
+        for offset in (0.0, 0.4):
+            rows.append(
+                {
+                    "ride_time_sec": t_int + offset,
+                    "camera_id": "cam_1",
+                    "track_id": 1,
+                    "class_name": "car_0",
+                    "center_x": 150.0,
+                    "center_y": 150.0,
+                    "x1": 120.0,
+                    "y1": 120.0,
+                    "x2": 180.0,
+                    "y2": 180.0,
+                    "confidence": 0.9,
+                }
+            )
+    pd.DataFrame(rows).to_parquet(session_dir / "detections.parquet")
+
+    moments_doc = {
+        "session_id": "short_cands",
+        "total_duration_sec": 60.0,
+        "candidate_count": 1,
+        "candidates": [
+            {
+                "id": "moment_001",
+                "start_sec": 1.0,
+                "end_sec": 5.0,
+                "duration_sec": 4.0,
+                "peak_sec": 3.0,
+                "event_type": "collision_candidate",
+                "event_score": 0.9,
+                "motion_score": 0.8,
+                "density_score": 0.7,
+                "camera_agreement": 0.5,
+                "confidence_score": 0.9,
+                "best_camera_id": "cam_1",
+                "active_cameras": ["cam_1"],
+            }
+        ],
+        "selected_moments": [],
+        "bumper_car_detected": True,
+        "cameras_with_bumper_cars": ["cam_1"],
+    }
+    (session_dir / "moments.json").write_text(json.dumps(moments_doc), encoding="utf-8")
+
+    meta = {
+        "session_id": "short_cands",
+        "duration_seconds": 60.0,
+        "cameras": [{"id": "cam_1"}],
+        "reel": {"only_bumper_cars": True, "target_reel_seconds": 30.0},
+    }
+    out_path = rank_and_select_moments(session_dir, meta)
+    ranked = json.loads(out_path.read_text(encoding="utf-8"))
+    eff = effective_duration(ranked["selected_moments"], 0.3)
+    assert 29.0 <= eff <= 32.0
+
+
+def test_rank_and_select_prioritizes_and_adds_confirmed_crashes(tmp_path: Path) -> None:
+    session_dir = tmp_path / "crash_wired"
+    session_dir.mkdir(parents=True)
+
+    moments_doc = {
+        "session_id": "crash_wired",
+        "total_duration_sec": 40.0,
+        "candidate_count": 2,
+        "candidates": [
+            {
+                "id": "moment_001",
+                "start_sec": 2.0,
+                "end_sec": 6.0,
+                "duration_sec": 4.0,
+                "peak_sec": 4.0,
+                "event_type": "crowd",
+                "event_score": 0.4,
+                "motion_score": 0.3,
+                "density_score": 0.3,
+                "camera_agreement": 0.5,
+                "confidence_score": 0.7,
+                "best_camera_id": "cam_1",
+                "active_cameras": ["cam_1"],
+            },
+            {
+                "id": "moment_002",
+                "start_sec": 12.0,
+                "end_sec": 16.0,
+                "duration_sec": 4.0,
+                "peak_sec": 14.0,
+                "event_type": "high_speed",
+                "event_score": 0.55,
+                "motion_score": 0.5,
+                "density_score": 0.5,
+                "camera_agreement": 0.5,
+                "confidence_score": 0.75,
+                "best_camera_id": "cam_1",
+                "active_cameras": ["cam_1"],
+            },
+        ],
+        "selected_moments": [],
+        "bumper_car_detected": True,
+        "cameras_with_bumper_cars": ["cam_1"],
+    }
+    (session_dir / "moments.json").write_text(json.dumps(moments_doc), encoding="utf-8")
+
+    crashes_doc = {
+        "session_id": "crash_wired",
+        "crashes": [
+            {
+                "camera_id": "cam_1",
+                "event_id": "crash_001",
+                "timestamp_sec": 4.0,  # overlaps moment_001 -> boosts it
+                "closing_speed_ft_s": 10.0,
+                "pileup_count": 3,
+            },
+            {
+                "camera_id": "cam_1",
+                "event_id": "crash_002",
+                "timestamp_sec": 25.0,  # uncovered -> synthesizes crash window
+                "closing_speed_ft_s": 8.5,
+                "pileup_count": 2,
+            },
+        ],
+    }
+    (session_dir / "crashes.json").write_text(json.dumps(crashes_doc), encoding="utf-8")
+
+    meta = {
+        "session_id": "crash_wired",
+        "duration_seconds": 40.0,
+        "cameras": [{"id": "cam_1"}],
+        "reel": {"only_bumper_cars": True, "target_reel_seconds": 12.0},
+    }
+    out_path = rank_and_select_moments(session_dir, meta)
+    ranked = json.loads(out_path.read_text(encoding="utf-8"))
+    assert ranked["crash_count"] == 2
+    selected = ranked["selected_moments"]
+    assert any(m.get("confirmed_crash") and m["id"] == "moment_001" for m in selected)
+    assert any(
+        m.get("event_type") == "confirmed_crash" and m["start_sec"] == 23.5 for m in selected
+    )

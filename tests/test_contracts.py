@@ -40,6 +40,8 @@ def test_spec_message_names():
         "session.notes",
         "logs.subscribe",
         "logs.unsubscribe",
+        "preview.open",
+        "preview.close",
         "ping",
     }
     assert set(SERVER_MESSAGES) == {

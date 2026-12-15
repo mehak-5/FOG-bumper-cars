@@ -104,6 +104,9 @@ async def input_args(cam: CameraConfig, rec: RecordingConfig, platform: str) -> 
     return [*extra, "-re", "-stream_loop", "-1", "-i", src.path]  # dev file: real-time, looping
 
 
+# Bumper car mein jhatke lagte hain, light ja sakti hai, PC band ho sakta hai.
+# Standard MP4 file aisi halat mein corrupt ho jati hai.
+# Yeh function aisi settings lagata hai ki file kabhi corrupt na ho.
 async def build_args(
     cam: CameraConfig,
     rec: RecordingConfig,
@@ -132,29 +135,33 @@ async def build_args(
         "1",
     ]
     if preview:
-        args.extend([
-            "-progress",
-            "pipe:2",
-            "-nostats",
-            "-y",
-            str(out_path),
-            "-an",
-            "-vf",
-            "scale=320:180,fps=2",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-",
-        ])
+        args.extend(
+            [
+                "-progress",
+                "pipe:2",
+                "-nostats",
+                "-y",
+                str(out_path),
+                "-an",
+                "-vf",
+                "scale=320:180,fps=2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]
+        )
     else:
-        args.extend([
-            "-progress",
-            "pipe:1",
-            "-nostats",
-            "-y",
-            str(out_path),
-        ])
+        args.extend(
+            [
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                "-y",
+                str(out_path),
+            ]
+        )
     return args
 
 
@@ -202,11 +209,15 @@ class CameraRecorder:
         self._stderr = ""
 
     # ---------------- public ----------------
+    # camera ki recording process ko launch karta h
+    # start recording after operator press start ride
     async def start(self) -> bool:
         """Start ffmpeg. True once frames flow, False if the camera failed. Never raises."""
         self._set_status("connecting")
         try:
-            args = await build_args(self.cam, self.rec, self.out_path, preview=self._on_frame is not None)
+            args = await build_args(
+                self.cam, self.rec, self.out_path, preview=self._on_frame is not None
+            )
             if self._spawn_fn:
                 self._proc = await self._spawn_fn(args, self.cam)
             else:
@@ -224,6 +235,7 @@ class CameraRecorder:
         ]
         return await self._ready
 
+    # recording bnd krta h gracefully and last frame ko save karta h
     async def stop(self) -> None:
         """Graceful stop: ffmpeg finalizes the file on `q`. Force-kills if it hangs."""
         if self._proc is None or self._exited.is_set():
@@ -285,7 +297,7 @@ class CameraRecorder:
         buf = bytearray()
         line_buf = ""
         while chunk := await out.read(65536):
-            # Check for progress lines (for compatibility with fake processes that send frame= to stdout)
+            # Check for progress lines (for fake processes sending frame= to stdout)
             text = chunk.decode("ascii", errors="ignore")
             if "frame=" in text:
                 line_buf += text
@@ -314,6 +326,7 @@ class CameraRecorder:
                 if m:
                     self._handle_frame_progress(int(m.group(1)))
 
+    # it checks is cameras are active or not ..periodically
     async def _watchdog(self) -> None:
         opened_by = time.monotonic() + self.rec.open_timeout_seconds
         stall = self.rec.disconnect_timeout_seconds
@@ -337,6 +350,8 @@ class CameraRecorder:
                 await asyncio.wait_for(t, 1.0)
         await self._on_close(code)
 
+    # Recording band hone ke baad safai karne wala function.
+    # 0-byte (khali) corrupt files ko storage se hatana aur final count record karna.
     async def _on_close(self, code: int | None) -> None:
         tail = " | ".join(self._stderr.strip().splitlines()[-2:])
         detail = f": {tail}" if tail else ""
@@ -344,7 +359,7 @@ class CameraRecorder:
             self._fail("unavailable", f"Could not open camera{detail}")
         elif self.status == "recording":
             if not self._stopping:
-                self._fail("failed", "Camera disconnected")
+                self._fail("failed", f"Camera disconnected (exit code {code}){detail}")
             elif self.frames > 0:
                 self._set_status("completed")
             else:

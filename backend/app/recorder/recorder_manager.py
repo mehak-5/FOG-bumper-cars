@@ -6,12 +6,13 @@ can never overlap.
 """
 
 from __future__ import annotations
-from collections.abc import Callable
+
 import asyncio
 import contextlib
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,12 +48,14 @@ class Session:
 def _now() -> datetime:
     return datetime.now(UTC)
 
-#hr new ride ki unique id bnata h
-#hlps in saving every ride video into separate folder
+
+# hr new ride ki unique id bnata h
+# hlps in saving every ride video into separate folder
 def make_session_id(now: datetime | None = None) -> str:
     return f"{(now or datetime.now()):%Y%m%d_%H%M%S}_{secrets.token_hex(3)}"
 
-#ride ki details session.json file m likhta h
+
+# ride ki details session.json file m likhta h
 def write_metadata(
     s: Session,
     status: str,
@@ -101,7 +104,9 @@ class RecorderManager:
         self._spawn_fn = spawn_fn
         self._fatal = fatal
         self._preview = preview
-        self._camera_opts = camera_opts or {}
+        cam_opts = dict(camera_opts or {})
+        self._release_cooldown = float(cam_opts.pop("release_cooldown", 1.0))
+        self._camera_opts = cam_opts
         self._on_frame = on_frame
         self.session: Session | None = None
         self.ride = IDLE
@@ -132,7 +137,9 @@ class RecorderManager:
                     "status": "idle",
                     "frames": 0,
                     "file": None,
-                    "error": None if readiness.get(c.id, {}).get("ready") else readiness.get(c.id, {}).get("reason"),
+                    "error": None
+                    if readiness.get(c.id, {}).get("ready")
+                    else readiness.get(c.id, {}).get("reason"),
                 }
                 for c in self.cfg.cameras
             ]
@@ -181,8 +188,8 @@ class RecorderManager:
         await self.bus.publish(Events.APP_NOTICE, {"level": level, "text": text})
 
     # ---------------- commands ----------------
-    #recording start krne ka master switch
-    #execute once operator press the start button
+    # recording start krne ka master switch
+    # execute once operator press the start button
     async def start_ride(self) -> None:
         async with self._lock:
             try:
@@ -196,7 +203,8 @@ class RecorderManager:
                     await self.bus.publish(
                         Events.RIDE_FINISHED, {"session_id": None, "status": "failed"}
                     )
-#it ends recording when the time runs out or operator presses stop
+
+    # it ends recording when the time runs out or operator presses stop
     async def end_ride(self, data: dict[str, Any] | None = None) -> None:
         data = data or {}
         reason = data.get("reason", "trigger")
@@ -332,8 +340,9 @@ class RecorderManager:
         self._notify()
         await asyncio.gather(*(c.stop() for c in s.cameras))  # all stop together
 
-        # Release cooldown: allow Windows DirectShow and USB drivers to cleanly release the camera handles
-        await asyncio.sleep(1.0)
+        # Release cooldown: allow Windows DirectShow/USB drivers to release camera handles
+        if self._release_cooldown > 0:
+            await asyncio.sleep(self._release_cooldown)
 
         if self._preview:
             for c in self.cfg.cameras:
