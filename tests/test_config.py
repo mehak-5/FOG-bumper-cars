@@ -142,4 +142,9 @@ def test_saving_the_live_config_keeps_the_new_sections(tmp_path):
     text = (ROOT / "config" / "venue.yaml").read_text(encoding="utf-8")
     p = tmp_path / "venue.yaml"
     save_config_text(p, yaml.safe_dump(yaml.safe_load(text), sort_keys=False))
-    assert load(p).geometry.calibration["camera_2"] == "config/calibration/bc2.json"
+    cfg = load(p)
+    assert cfg.geometry.calibration["camera_2"] == "config/calibration/bc2.json"
+    assert (cfg.reel.width, cfg.reel.height, cfg.reel.fps) == (1080, 1920, 30)
+    assert cfg.reel.brand_text == "Presented by FOG Technologies"
+    assert cfg.reel.trendy_mode is True
+    assert cfg.reel.logo_file and Path(cfg.reel.logo_file).is_file()

@@ -24,6 +24,7 @@ from backend.app.processing.settings import ProcessingSettings, load_settings
 log = logging.getLogger("processing.extraction")
 
 DEFAULT_FRAME_STRIDE = 3
+TARGET_SAMPLE_HZ = 10.0
 DEFAULT_TRACKER = Path(__file__).resolve().parent.parent.parent / "config" / "bytetrack_bumper.yaml"
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent.parent / "models" / "best.pt"
 DEFAULT_BUMPER_CAR_CLASSES = (
@@ -280,12 +281,20 @@ def _floor_fields(
     return round(x_ft, 3), round(y_ft, 3), mapper.is_playable((x_ft, y_ft), is_floor=True)
 
 
+def compute_frame_stride(fps: float, frame_stride: int | None = None) -> int:
+    """Compute sampling stride: explicit override or adaptive ~10 Hz stride for the video FPS."""
+    if frame_stride is not None:
+        return max(1, int(frame_stride))
+    safe_fps = fps if fps and 0 < fps <= 240 else 25.0
+    return max(1, round(safe_fps / TARGET_SAMPLE_HZ))
+
+
 def extract_camera_video(
     video_path: Path,
     camera_id: str,
     offset_sec: float,
     detector: Detector,
-    frame_stride: int = DEFAULT_FRAME_STRIDE,
+    frame_stride: int | None = None,
     mapper: SpatialMapper | None = None,
 ) -> list[dict[str, Any]]:
     """Sample frames from a video, run detector, and align to ride timeline.
@@ -302,6 +311,7 @@ def extract_camera_video(
     fps = cap.get(cv2.CAP_PROP_FPS)
     if not fps or fps <= 0 or fps > 240:
         fps = 25.0
+    stride = compute_frame_stride(fps, frame_stride)
 
     records: list[dict[str, Any]] = []
     frame_idx = 0
@@ -309,11 +319,14 @@ def extract_camera_video(
 
     try:
         while True:
-            ret, frame = cap.read()
-            if not ret:
+            if not cap.grab():
                 break
 
-            if frame_idx % frame_stride == 0:
+            if frame_idx % stride == 0:
+                ret, frame = cap.retrieve()
+                if not ret or frame is None:
+                    frame_idx += 1
+                    continue
                 video_time_sec = round(frame_idx / fps, 3)
                 ride_time_sec = round(video_time_sec + offset_sec, 3)
                 boxes = detector.track_frame(frame)
@@ -357,7 +370,7 @@ def extract_session_detections(
     session_dir: Path,
     meta: dict[str, Any],
     detector: Detector | None = None,
-    frame_stride: int = DEFAULT_FRAME_STRIDE,
+    frame_stride: int | None = None,
     settings: ProcessingSettings | None = None,
 ) -> Path:
     """Extract detections for all cameras in session and save detections.parquet."""

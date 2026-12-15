@@ -33,10 +33,10 @@
 .reel-actions { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .35rem; align-items: center; }
 .reel-actions button, .reel-actions a[role="button"] { width: auto; padding: .22rem .55rem; font-size: .82rem; margin: 0; }
 .reel-drawer { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-start; margin-top: .5rem; }
-.reel-drawer video { max-width: 100%; border-radius: var(--pico-border-radius); background: #000; }
+.reel-drawer video { max-width: 100%; max-height: 60vh; object-fit: contain; border-radius: var(--pico-border-radius); background: #000; }
 .qr-box { display: flex; flex-direction: column; gap: .4rem; align-items: flex-start; }
 .qr-box img { background: #fff; padding: .25rem; border-radius: var(--pico-border-radius); }
 #reel-modal article { max-width: 760px; width: 92vw; }
-#reel-modal video { width: 100%; max-height: 55vh; border-radius: var(--pico-border-radius); background: #000; }
+#reel-modal video { width: 100%; max-height: 65vh; object-fit: contain; border-radius: var(--pico-border-radius); background: #000; }
 .reel-modal-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 1rem; margin-top: .75rem; }
 .reel-modal-links { display: flex; gap: .5rem; flex-wrap: wrap; }

@@ -505,3 +505,184 @@ def test_strict_camera_filtering_excludes_blind_camera_when_both_cameras_enabled
     # BGR format: red frame -> R channel >> B channel across right half
     b, g, r = frame[frame.shape[0] // 2, (frame.shape[1] * 3) // 4]
     assert int(r) > 150 and int(b) < 50
+
+
+def test_brand_overlay_png_renders_bottom_pill(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from backend.app.reel.branding import (
+        DEFAULT_BRAND_TEXT,
+        DEFAULT_LOGO_PATH,
+        render_brand_overlay_png,
+    )
+
+    assert DEFAULT_LOGO_PATH.is_file()
+    out_png = tmp_path / "overlay.png"
+    res = render_brand_overlay_png(
+        out_png,
+        1080,
+        1920,
+        logo_path=DEFAULT_LOGO_PATH,
+        brand_text=DEFAULT_BRAND_TEXT,
+    )
+    assert res == out_png and out_png.is_file()
+    with Image.open(out_png) as img:
+        assert img.size == (1080, 1920)
+        assert img.mode == "RGBA"
+        # Top center should be fully transparent; full-width bottom bar spans left to right
+        assert img.getpixel((540, 100))[3] == 0
+        assert img.getpixel((10, 1890))[3] > 150
+        assert img.getpixel((540, 1890))[3] > 150
+        assert img.getpixel((1070, 1890))[3] > 150
+
+
+def test_compute_moving_car_focus_ignores_parked_cars() -> None:
+    import pandas as pd
+
+    from backend.app.reel.builder import _compute_moving_car_focus
+
+    df = pd.DataFrame(
+        [
+            # Parked car at bottom (0 movement)
+            {
+                "camera_id": "camera_1",
+                "ride_time_sec": 1.0,
+                "track_id": 1,
+                "center_x": 540.0,
+                "center_y": 1700.0,
+            },
+            {
+                "camera_id": "camera_1",
+                "ride_time_sec": 2.0,
+                "track_id": 1,
+                "center_x": 540.0,
+                "center_y": 1700.0,
+            },
+            # Moving car in upper-right quadrant
+            {
+                "camera_id": "camera_1",
+                "ride_time_sec": 1.0,
+                "track_id": 2,
+                "center_x": 700.0,
+                "center_y": 500.0,
+            },
+            {
+                "camera_id": "camera_1",
+                "ride_time_sec": 2.0,
+                "track_id": 2,
+                "center_x": 820.0,
+                "center_y": 580.0,
+            },
+        ]
+    )
+    focus = _compute_moving_car_focus(df, "camera_1", 0.5, 2.5, (1080, 1920))
+    assert focus is not None
+    fx, fy = focus
+    assert fx > 0.65 and fy < 0.35
+
+
+@pytest.mark.skipif(not has_ffmpeg, reason="ffmpeg/ffprobe not installed")
+def test_trendy_vertical_1080x1920_reel_with_logo_and_slowmo(tmp_path: Path) -> None:
+    sdir = tmp_path / "ride_20260101_120000_trendy"
+    sdir.mkdir(parents=True)
+
+    cam1 = sdir / "camera_1.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x480:rate=30",
+            "-t",
+            "8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(cam1),
+        ],
+        check=True,
+    )
+
+    atomic_write_json(
+        sdir / "moments.json",
+        {
+            "session_id": "20260101_120000_trendy",
+            "total_duration_sec": 8.0,
+            "bumper_car_detected": True,
+            "cameras_with_bumper_cars": ["camera_1"],
+            "selected_moments": [
+                {
+                    "id": "m1",
+                    "start_sec": 0.5,
+                    "end_sec": 3.0,
+                    "duration_sec": 2.5,
+                    "peak_sec": 1.75,
+                    "event_type": "confirmed_crash",
+                    "confirmed_crash": True,
+                    "score": 0.95,
+                    "best_camera_id": "camera_1",
+                    "active_cameras": ["camera_1"],
+                },
+                {
+                    "id": "m2",
+                    "start_sec": 4.5,
+                    "end_sec": 7.0,
+                    "duration_sec": 2.5,
+                    "peak_sec": 5.75,
+                    "event_type": "collision_candidate",
+                    "score": 0.70,
+                    "best_camera_id": "camera_1",
+                    "active_cameras": ["camera_1"],
+                },
+            ],
+        },
+    )
+
+    meta = {
+        "session_id": "20260101_120000_trendy",
+        "status": "completed",
+        "duration_seconds": 8.0,
+        "cameras": [{"id": "camera_1", "file": "camera_1.mp4", "offset_sec": 0.0}],
+        "reel": {
+            "width": 1080,
+            "height": 1920,
+            "fps": 30,
+            "crossfade_seconds": 0.3,
+            "trendy_mode": True,
+            "brand_text": "Presented by FOG Technologies",
+        },
+    }
+    atomic_write_json(sdir / "session.json", meta)
+
+    out_reel = build_reel(sdir, meta)
+    assert out_reel.is_file()
+    info = probe_media(out_reel)
+    v_stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+    a_stream = next(s for s in info["streams"] if s["codec_type"] == "audio")
+    assert v_stream["width"] == 1080
+    assert v_stream["height"] == 1920
+    assert a_stream["codec_name"] == "aac"
+    # m1 (2.5s) + flashback slow-mo (~3.15s) + m2 (2.5s) minus transitions > 6.5s
+    assert float(info["format"]["duration"]) > 6.5
+    assert not (sdir / "clips").exists()
+
+
+def test_flashback_badge_png_renders_top_pill(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from backend.app.reel.branding import render_flashback_badge_png
+
+    badge_path = render_flashback_badge_png(tmp_path / "flashback_badge.png", 1080, 1920)
+    assert badge_path.is_file()
+    with Image.open(badge_path) as img:
+        assert img.size == (1080, 1920)
+        assert img.mode == "RGBA"
+        # Top pill band (~y=60..140) should contain non-transparent pixels
+        alpha = img.getchannel("A")
+        top_band = alpha.crop((300, 40, 780, 180))
+        assert top_band.getbbox() is not None

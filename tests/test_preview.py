@@ -216,3 +216,16 @@ async def test_stop_kills_everything_and_stays_stopped():
     pm.set_recording("camera_1", False)  # must not relaunch after stop()
     await asyncio.sleep(0.05)
     assert len(spawn.procs) == n
+
+
+async def test_preview_stderr_is_surfaced_in_readiness():
+    pm, spawn, *_ = make()
+    pm.start()
+    await settle()
+    proc = spawn.for_cam("camera_1")[0]
+    proc.stderr.feed_data(b"Could not open OBS Virtual Camera\n")
+    proc.finish(1)
+    await settle()
+    r = pm.get_readiness()["camera_1"]
+    assert not r["ready"] and "OBS Virtual Camera" in r["reason"]
+    pm.stop()

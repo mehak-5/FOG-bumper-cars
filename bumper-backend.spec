@@ -46,6 +46,7 @@ hidden_imports = sorted(
 datas = [
     ("backend/app/ui/templates", "backend/app/ui/templates"),
     ("backend/app/ui/static", "backend/app/ui/static"),
+    ("backend/assets", "backend/assets"),
     ("config/venue.yaml", "config"),
 ]
 

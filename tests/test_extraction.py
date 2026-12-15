@@ -352,3 +352,16 @@ def test_session_parquet_carries_world_columns_and_segmentation_still_runs(tmp_p
     assert df["world_x_ft"].notna().all()
     segment_session(sdir, meta)  # the wider schema must not break the next stage
     assert (sdir / "moments.json").is_file()
+
+
+def test_compute_frame_stride_adapts_to_fps(tmp_path):
+    from backend.app.processing.extraction import compute_frame_stride
+
+    assert compute_frame_stride(25.0) == 2
+    assert compute_frame_stride(30.0) == 3
+    assert compute_frame_stride(60.0) == 6
+    assert compute_frame_stride(60.0, frame_stride=3) == 3
+
+    vid60 = make_test_video(tmp_path / "cam60.mp4", num_frames=12, fps=60.0)
+    recs = extract_camera_video(vid60, "camera_1", 0.0, FakeDetector())
+    assert sorted({r["frame_idx"] for r in recs}) == [0, 6]

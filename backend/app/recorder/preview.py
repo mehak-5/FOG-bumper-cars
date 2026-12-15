@@ -100,7 +100,7 @@ async def _default_spawn(ffmpeg_path: str, args: list[str]) -> asyncio.subproces
         *args,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
         **kwargs,
     )
 
@@ -112,6 +112,7 @@ class _Pipe:
     task: asyncio.Task[None] | None = None
     last_frame: bytes | None = None
     last_frame_at: float | None = None
+    last_error: str | None = None
     recording: bool = False
     active: bool = False
     backoff: float = 1.0
@@ -223,7 +224,7 @@ class PreviewManager:
             elif pipe.last_frame_at is not None:
                 ready, reason = False, "stale frame"
             else:
-                ready, reason = False, "no frame yet"
+                ready, reason = False, pipe.last_error or "no frame yet"
             result[cid] = {"ready": ready, "reason": reason, "last_frame_at": at}
         return result
 
@@ -273,6 +274,25 @@ class PreviewManager:
             await asyncio.sleep(pipe.backoff)
             pipe.backoff = min(pipe.backoff * 2, self._backoff_max)
 
+    async def _drain_stderr(self, pipe: _Pipe, proc: Any) -> None:
+        """Log and record FFmpeg preview stderr lines (e.g. DirectShow/OBS failures)."""
+        err_stream = getattr(proc, "stderr", None)
+        if err_stream is None:
+            return
+        buf = ""
+        while chunk := await err_stream.read(4096):
+            buf += chunk.decode("utf-8", errors="replace")
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                text = line.strip()
+                if text:
+                    pipe.last_error = text
+                    log.warning("[%s] preview ffmpeg: %s", pipe.cam.id, text)
+        tail = buf.strip()
+        if tail:
+            pipe.last_error = tail
+            log.warning("[%s] preview ffmpeg: %s", pipe.cam.id, tail)
+
     async def _run_once(self, pipe: _Pipe) -> None:
         args = await preview_args(pipe.cam, self.rec)
         log.info("[%s] opening preview pipe", pipe.cam.id)
@@ -282,9 +302,11 @@ class PreviewManager:
             proc = await _default_spawn(self.rec.ffmpeg_path, args)
         pipe.proc = proc
         pipe.buf = bytearray()
+        stderr_task = asyncio.create_task(self._drain_stderr(pipe, proc))
         try:
             while chunk := await proc.stdout.read(65536):
                 pipe.backoff = self._backoff_start  # data is flowing: reset backoff
+                pipe.last_error = None
                 pipe.buf += chunk
                 for frame in extract_frames(pipe.buf):
                     pipe.last_frame = frame
@@ -294,5 +316,9 @@ class PreviewManager:
         finally:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(stderr_task, 0.5)
+            if not stderr_task.done():
+                stderr_task.cancel()
             if pipe.proc is proc:
                 pipe.proc = None

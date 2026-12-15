@@ -25,7 +25,7 @@ The branch implements a complete, offline-first bumper-car recording, AI highlig
 | **Triggers** | `backend/app/triggers/{keyboard_trigger,pcb_trigger}.py` | Global `pynput` debounced keyboard trigger + hardware PCB stub |
 | **Processing & Geometry** | `backend/app/processing/{worker,service,pipeline,settings,types,extraction,segmentation,ranking}.py` | Isolated OS worker process, FIFO job queue, YOLO + ByteTrack extraction, `SpatialMapper` projection, segmentation, 30s highlight ranking |
 | **Spatial & Crash Engine** | `backend/app/processing/geometry/{mapper,calibration}.py`, `backend/app/processing/crash/{crash_engine,detect}.py` | Planar homography (`pixel_to_floor`, `floor_to_pixel`), Shapely floor masking, `floor_homography` unit/RANSAC importer, Savitzky-Golay 3-condition `CrashStateMachine` |
-| **Reel Builder** | `backend/app/reel/{builder,ffmpeg_ops}.py` | FFmpeg/FFprobe media primitives (`ffmpeg_ops.py`) + reel orchestration (`builder.py`: `xfade` crossfade joining, `-movflags +faststart`, `poster.jpg` generation) |
+| **Reel Builder** | `backend/app/reel/{builder,ffmpeg_ops,branding}.py`, `backend/assets/fog_logo.png` | 1080×1920 @ 30fps vertical reel engine (`branding.py` bottom pill `"Presented by FOG Technologies"`, blurred 9:16 fill, color pop, slow-mo crash, dynamic `xfade`, `+faststart`) |
 | **Operator UI & WebSocket** | `backend/app/ui/{router.py,templates/*,ts/*,static/*}`, `backend/app/ws/{router,handlers,connection_manager}.py` | Jinja2 + HTMX + Pico.css pages (`console`, `cameras`, `settings`, `history` with `#reel-modal`, `logs`), strict TS WebSocket client |
 | **Public Share & Services** | `backend/app/public/app.py`, `backend/app/services/{desktop,publisher,qr,session_store,share,startup,tunnel}.py` | Isolated share server, token index (`share_index.json`), QR PNG generation, Cloudflare/ngrok tunnel manager, boot recovery |
 | **Config & Models** | `config/venue.yaml`, `config/calibration/{bc1,bc2}.json`, `backend/config/bytetrack_bumper.yaml`, `backend/models/best.pt` | Venue config, sample calibrations, ByteTrack config, custom bumper-car YOLO weights (`car_0`) |
@@ -41,7 +41,7 @@ The branch implements a complete, offline-first bumper-car recording, AI highlig
 - `trigger`: `debounce_seconds`
 - `storage`: `sessions_dir`, `disk_warn_gb`
 - `server`: `port` (`8000`), `public_port` (`8001`, validated distinct)
-- `reel`: `both_cameras`, `crossfade_seconds` (`0.3`), `target_reel_seconds` (`30.0`), `width` (`1280`), `height` (`720`), `fps` (`25`), `intro_file`, `outro_file`, `only_bumper_cars` (`True`), `target_classes`
+- `reel`: `both_cameras`, `crossfade_seconds` (`0.3`), `target_reel_seconds` (`30.0`), `width` (`1080`), `height` (`1920`), `fps` (`30`), `logo_file` (`backend/assets/fog_logo.png`), `brand_text` (`Presented by FOG Technologies`), `music_file`, `trendy_mode` (`True`), `intro_file`, `outro_file`, `only_bumper_cars` (`True`), `target_classes`
 - `cameras`: `id`, `name`, `source` (webcam index/name, stream URL, or video file), `enabled`, `input_args`
 - `geometry`: `default_profile` (`ring_car` / `body_car`), `profiles` (`car_radius_ft`, `ground_offset_ft`, `contact_slack_ft`), `calibration` (`camera_id -> json path`)
 - `detection`: `model_path` (`backend/models/best.pt`), `tracker_config` (`backend/config/bytetrack_bumper.yaml`), `conf` (`0.15`), `iou` (`0.75`), `imgsz` (`640`)
@@ -128,7 +128,7 @@ All **6 / 6 CI checks** pass cleanly on `mj-bc-v1`:
 |---|---|---|
 | Ruff Lint | `.venv\Scripts\python.exe -m ruff check .` | **PASSED** (0 errors; `bumper-car-moments-model-train` excluded in `pyproject.toml`) |
 | Ruff Format | `.venv\Scripts\python.exe -m ruff format --check backend tests tools` | **PASSED** (91 files formatted) |
-| Pytest Suite | `.venv\Scripts\python.exe -m pytest` | **PASSED** (**287 passed**, 0 failed) |
+| Pytest Suite | `.venv\Scripts\python.exe -m pytest` | **PASSED** (**291 passed**, 0 failed) |
 | TypeScript Codegen | `.venv\Scripts\python.exe tools/build_ts.py --check` | **PASSED** (`messages.generated.ts` up to date) |
 | TypeScript Typecheck | `npm run typecheck` | **PASSED** (`tsc -p electron --noEmit`) |
 | Electron Tests | `npm test` | **PASSED** (**9 passed**, 0 failed) |

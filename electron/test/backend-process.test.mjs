@@ -1,6 +1,9 @@
 // Run with: npm test   (compiles electron/src first)
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import {
   BackendProcess,
@@ -27,21 +30,35 @@ test("resolveBackendCommand: dev uses python -m, packaged uses bundled exe", () 
 });
 
 test("resolveBackendCommand: auto-detects .venv in repoRoot if present", () => {
-  // Point to current repo root which has .venv
-  const detected = resolveBackendCommand({ isPackaged: false, resourcesPath: "R", repoRoot: process.cwd(), env: {} });
-  if (process.platform === "win32") {
-    assert.match(detected.command.replaceAll("\\", "/"), /\.venv\/Scripts\/python\.exe$/);
-  } else {
-    assert.match(detected.command, /\.venv\/bin\/python$/);
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "bumper-venv-"));
+  try {
+    const venvRel =
+      process.platform === "win32"
+        ? path.join(".venv", "Scripts", "python.exe")
+        : path.join(".venv", "bin", "python");
+    const venvBin = path.join(tmpRepo, venvRel);
+    fs.mkdirSync(path.dirname(venvBin), { recursive: true });
+    fs.writeFileSync(venvBin, "");
+
+    const detected = resolveBackendCommand({
+      isPackaged: false,
+      resourcesPath: "R",
+      repoRoot: tmpRepo,
+      env: {},
+    });
+    assert.equal(detected.command, venvBin);
+
+    // Explicit BUMPER_PYTHON still takes precedence over .venv
+    const overridden = resolveBackendCommand({
+      isPackaged: false,
+      resourcesPath: "R",
+      repoRoot: tmpRepo,
+      env: { BUMPER_PYTHON: "explicit_python" },
+    });
+    assert.equal(overridden.command, "explicit_python");
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
-  // Explicit BUMPER_PYTHON still takes precedence over .venv
-  const overridden = resolveBackendCommand({
-    isPackaged: false,
-    resourcesPath: "R",
-    repoRoot: process.cwd(),
-    env: { BUMPER_PYTHON: "explicit_python" },
-  });
-  assert.equal(overridden.command, "explicit_python");
 });
 
 test("waitForHealth resolves once the backend reports ok", async () => {

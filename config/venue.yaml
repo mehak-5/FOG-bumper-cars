@@ -26,6 +26,13 @@ reel:
   both_cameras: false
   crossfade_seconds: 0.3
   target_reel_seconds: 30.0
+  width: 1080
+  height: 1920
+  fps: 30
+  logo_file: backend/assets/fog_logo.png
+  brand_text: Presented by FOG Technologies
+  music_file: backend/assets/reel_music.mp3
+  trendy_mode: true
 cameras:
 - id: camera_1
   name: Arena Front
